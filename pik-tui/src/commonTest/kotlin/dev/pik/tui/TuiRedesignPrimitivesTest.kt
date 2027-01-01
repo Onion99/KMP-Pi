@@ -129,6 +129,54 @@ class TuiRedesignPrimitivesTest {
         assertEquals("hello", submitted)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun editorSupportsInsetRoundedMarginsIndependentWallsAndRoundedAutocompleteClicks() = runTest {
+        val editor = Editor(
+            theme = EditorTheme(
+                borderStyle = BorderStyle.ROUNDED,
+                promptPrefix = "› ",
+                horizontalInset = 2,
+                autocompleteAbove = true,
+                autocompleteRounded = true,
+                leftBorderColor = { AnsiColors.fgHex("#E86A58") + it + "\u001B[39m" },
+                rightBorderColor = { AnsiColors.fgHex("#2D313D") + it + "\u001B[39m" },
+            ),
+            scope = this,
+            placeholder = "Rounded inset...",
+        )
+        editor.focused = true
+        editor.setAutocompleteProvider(
+            CombinedAutocompleteProvider(
+                commandsProvider = {
+                    listOf(
+                        SlashCommand("model", "Switch model"),
+                        SlashCommand("theme", "Switch theme"),
+                    )
+                },
+            ),
+        )
+
+        val idle = editor.render(60)
+        assertTrue(idle.all { visibleWidth(it) <= 60 })
+        val topPlain = stripAnsi(idle.first())
+        val botPlain = stripAnsi(idle.last())
+        assertTrue(topPlain.startsWith("  ╭") && topPlain.endsWith("╮  "), "Expected 2-col inset rounded top:\n$topPlain")
+        assertTrue(botPlain.startsWith("  ╰") && botPlain.endsWith("╯  "), "Expected 2-col inset rounded bottom:\n$botPlain")
+
+        editor.handleInput("/")
+        advanceUntilIdle()
+        assertTrue(editor.isAutocompleteOpen())
+        val withAc = editor.render(60)
+        assertTrue(withAc.all { visibleWidth(it) <= 60 })
+        val acPlain = withAc.map(::stripAnsi)
+        val themeRow = acPlain.indexOfFirst { "/theme" in it }
+        assertTrue(themeRow >= 1, "Expected /theme inside rounded autocomplete frame:\n${acPlain.joinToString("\n")}")
+        assertTrue(acPlain[0].startsWith("  ╭") && acPlain[0].endsWith("╮  "), "Rounded autocomplete top expected:\n${acPlain[0]}")
+        assertTrue(editor.handleAutocompleteClick(editorLocalRow = themeRow, screenCol = 8))
+        assertTrue(editor.getText().startsWith("/theme"), "Expected click to apply /theme, got '${editor.getText()}'")
+    }
+
     @Test
     fun scrollViewReportsDetachedScrollStateAndMarkdownCustomCodeBlocksStreamIdentically() {
         val sv = ScrollView(Text((1..40).joinToString("\n") { "line $it" }), follow = ScrollFollow.END)

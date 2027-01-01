@@ -5434,17 +5434,29 @@ public class InteractiveMode(
                 InteractiveTheme.featheredRule(w, pal.ruleSoftRgb, pal.ruleMidRgb, pal.ruleMidRgb, peakRatio = 0.5, bgCode = pal.bgModal, peakStrength = 0.35)
             }
 
+            private val roundedTopFn: (Int, String?, String?) -> String = { w, tL, tR ->
+                InteractiveTheme.roundedModalTopBorder(w, tL, tR)
+            }
+
+            private val roundedBottomFn: (Int) -> String = { w ->
+                InteractiveTheme.roundedModalBottomBorder(w)
+            }
+
+            private val roundedWallFn: (String) -> String = { s ->
+                InteractiveTheme.canvasBorderWall(s, InteractiveTheme.elevatedBorderFg())
+            }
+
             private val box = Box(
                 paddingX = 2,
                 paddingY = 0,
                 bordered = true,
-                borderStyle = BorderStyle.HORIZON,
-                borderColorFn = InteractiveTheme::borderFocus,
+                borderStyle = BorderStyle.ROUNDED,
+                borderColorFn = roundedWallFn,
                 bgFn = InteractiveTheme::modalBg,
                 title = InteractiveTheme.accentBold(titleProvider?.invoke() ?: title),
                 titleRight = titleRightProvider?.invoke() ?: titleRight,
-                topBorderFn = horizonTopFn,
-                bottomBorderFn = horizonBottomFn,
+                topBorderFn = roundedTopFn,
+                bottomBorderFn = roundedBottomFn,
             ).apply {
                 addChild(content)
             }
@@ -5452,6 +5464,7 @@ public class InteractiveMode(
             private fun syncBoxStyleForTheme() {
                 val pal = InteractiveTheme.current
                 val noColor = terminal.colorSupport == TerminalColorSupport.NONE
+                val isRounded = pal.cornerStyle != PikCornerStyle.SHARP
                 when {
                     pal.style == PikTuiStyle.CLASSIC_BOXED -> {
                         box.borderStyle = BorderStyle.ROUNDED
@@ -5460,11 +5473,17 @@ public class InteractiveMode(
                         box.bottomBorderFn = null
                     }
                     pal.bgModal.isEmpty() || noColor -> {
-                        // Transparent (`minimal`) or `NO_COLOR`: square walls cleanly separate modal over text
-                        box.borderStyle = BorderStyle.SQUARE
+                        // Transparent (`minimal`) or `NO_COLOR`: explicit walls separate modal over text
+                        box.borderStyle = if (isRounded) BorderStyle.ROUNDED else BorderStyle.SQUARE
                         box.borderColorFn = InteractiveTheme::borderSubtle
                         box.topBorderFn = null
                         box.bottomBorderFn = null
+                    }
+                    isRounded -> {
+                        box.borderStyle = BorderStyle.ROUNDED
+                        box.borderColorFn = roundedWallFn
+                        box.topBorderFn = roundedTopFn
+                        box.bottomBorderFn = roundedBottomFn
                     }
                     else -> {
                         box.borderStyle = BorderStyle.HORIZON

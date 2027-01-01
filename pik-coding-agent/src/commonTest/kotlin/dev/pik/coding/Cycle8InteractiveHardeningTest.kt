@@ -227,11 +227,11 @@ class Cycle8InteractiveHardeningTest {
             val job = async { mode.run() }
             advanceUntilIdle()
 
-            // Under NO_COLOR, floating modals must render explicit SQUARE vertical walls (`│`)
+            // Under NO_COLOR, floating modals on rounded themes must render explicit ROUNDED walls (`╭│╰`)
             vt.sendInput("\u000B") // Ctrl+K Command Palette
             advanceUntilIdle()
             val palettePlain = vt.plainScreenText()
-            assertTrue("┌" in palettePlain && "│" in palettePlain && "└" in palettePlain, "NO_COLOR modal must use SQUARE borders:\n$palettePlain")
+            assertTrue("╭" in palettePlain && "│" in palettePlain && "╰" in palettePlain, "NO_COLOR modal must use explicit rounded borders:\n$palettePlain")
             vt.sendInput("\u001B") // close palette
             advanceUntilIdle()
 

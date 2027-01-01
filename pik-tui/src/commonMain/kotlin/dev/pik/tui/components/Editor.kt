@@ -55,6 +55,10 @@ public data class EditorTheme(
     val topBorderRenderer: ((width: Int, leftLabel: String, rightLabel: String) -> String)? = null,
     val bottomBorderRenderer: ((width: Int, belowCount: Int) -> String)? = null,
     val externalFooterRenderer: ((width: Int) -> String?)? = null,
+    val leftBorderColor: ((String) -> String)? = null,
+    val rightBorderColor: ((String) -> String)? = null,
+    val autocompleteRounded: Boolean = false,
+    val autocompleteBorderColor: ((String) -> String)? = null,
 )
 
 /**
@@ -476,7 +480,8 @@ public open class Editor(
     }
 
     private fun computeHorizonGeometry(width: Int, curTheme: EditorTheme): Triple<Int, Int, Int> {
-        if (curTheme.borderStyle != BorderStyle.HORIZON) return Triple(0, width, 0)
+        val hasMargins = curTheme.horizontalInset > 0 || curTheme.maxContentWidth != null
+        if (curTheme.borderStyle != BorderStyle.HORIZON && !hasMargins) return Triple(0, width, 0)
         val maxW = curTheme.maxContentWidth
         if (maxW != null && width > maxW + 4) {
             val leftM = (width - maxW) / 2
@@ -498,7 +503,10 @@ public open class Editor(
                 leftM + edgeW + innerPad + promptW
             }
             BorderStyle.NONE -> 1 + promptW
-            BorderStyle.SQUARE, BorderStyle.ROUNDED -> 2 + promptW
+            BorderStyle.SQUARE, BorderStyle.ROUNDED -> {
+                val (leftM, _, _) = computeHorizonGeometry(lastRenderWidth.coerceAtLeast(24), curTheme)
+                leftM + 2 + promptW
+            }
         }
     }
 
@@ -1601,6 +1609,7 @@ public open class Editor(
         val isHorizon = curTheme.borderStyle == BorderStyle.HORIZON
         val isBoxed = curTheme.borderStyle == BorderStyle.SQUARE || curTheme.borderStyle == BorderStyle.ROUNDED
         val (leftMargin, boxW, rightMargin) = computeHorizonGeometry(width, curTheme)
+        val useMargins = isHorizon || leftMargin > 0 || rightMargin > 0
         lastRenderWidth = width
         val promptPrefix = curTheme.promptPrefix
         val promptW = if (promptPrefix.isEmpty()) 0 else visibleWidth(promptPrefix)
@@ -1611,7 +1620,7 @@ public open class Editor(
         // or splits APC markers when a user types right up to the right edge of a line.
         val contentWidth = when {
             isHorizon -> (boxW - leftEdgeW - horizonLeadPad - promptW - 2).coerceAtLeast(4)
-            isBoxed -> (width - 5 - promptW).coerceAtLeast(4)
+            isBoxed -> (boxW - 5 - promptW).coerceAtLeast(4)
             else -> (width - 3 - promptW).coerceAtLeast(4)
         }
         lastContentWidth = contentWidth
@@ -1620,12 +1629,12 @@ public open class Editor(
         val cursorSnap = if (kineticActive) kinetic.cursorSnapshot(inputFeedbackMode, kineticPalette) else null
         val textStartCol = when {
             isHorizon -> leftMargin + leftEdgeW + horizonLeadPad + promptW
-            isBoxed -> 2 + promptW
+            isBoxed -> leftMargin + 2 + promptW
             else -> 1 + promptW
         }
         val maxInnerScreenCol = when {
             isHorizon -> (leftMargin + boxW - 2).coerceAtLeast(textStartCol)
-            isBoxed -> (width - 3).coerceAtLeast(textStartCol)
+            isBoxed -> (leftMargin + boxW - 3).coerceAtLeast(textStartCol)
             else -> (width - 1).coerceAtLeast(textStartCol)
         }
         val allowKineticBlockCursor = !useHardwareCursor
@@ -1659,34 +1668,63 @@ public open class Editor(
         fun wrapHorizonMargin(innerLine: String): String =
             if (leftMargin == 0 && rightMargin == 0) innerLine else "$canvasMarginL$innerLine$canvasMarginR"
 
+        var acTopPad = 0
+        var acSidePad = 0
+        var acRawCount = 0
+        var acClickW = 0
         val acLines = autocompleteList?.let { ac ->
-            val rawAc = ac.render(if (isHorizon) boxW else if (isBoxed) (width - 2).coerceAtLeast(4) else width)
-            if (isHorizon) {
-                rawAc.map { ln ->
-                    val inner = curTheme.autocompleteBg?.invoke(padToWidth(ln, boxW)) ?: padToWidth(ln, boxW)
-                    wrapHorizonMargin(inner)
+            if (curTheme.autocompleteRounded && boxW >= 8) {
+                val acInnerW = (boxW - 2).coerceAtLeast(4)
+                val rawAc = ac.render(acInnerW)
+                acTopPad = 1
+                acSidePad = 1
+                acRawCount = rawAc.size
+                acClickW = acInnerW
+                val acBorderFn = curTheme.autocompleteBorderColor ?: curTheme.borderColor
+                val wall = acBorderFn("│")
+                val topBar = acBorderFn("╭" + "─".repeat(acInnerW) + "╮")
+                val botBar = acBorderFn("╰" + "─".repeat(acInnerW) + "╯")
+                buildList(rawAc.size + 2) {
+                    add(wrapHorizonMargin(topBar))
+                    for (ln in rawAc) {
+                        val fitted = padToWidth(truncateToWidth(ln, acInnerW, ellipsis = ""), acInnerW)
+                        val styled = curTheme.autocompleteBg?.invoke(fitted) ?: fitted
+                        add(wrapHorizonMargin("$wall$styled$wall"))
+                    }
+                    add(wrapHorizonMargin(botBar))
                 }
-            } else if (curTheme.autocompleteBg != null) {
-                rawAc.map { ln -> curTheme.autocompleteBg.invoke(padToWidth(ln, width)) }
             } else {
-                rawAc
+                val renderW = if (useMargins) boxW else if (isBoxed) (width - 2).coerceAtLeast(4) else width
+                val rawAc = ac.render(renderW)
+                acRawCount = rawAc.size
+                acClickW = if (useMargins) boxW else if (curTheme.autocompleteBg != null) width else renderW
+                if (useMargins) {
+                    rawAc.map { ln ->
+                        val inner = curTheme.autocompleteBg?.invoke(padToWidth(ln, boxW)) ?: padToWidth(ln, boxW)
+                        wrapHorizonMargin(inner)
+                    }
+                } else if (curTheme.autocompleteBg != null) {
+                    rawAc.map { ln -> curTheme.autocompleteBg.invoke(padToWidth(ln, width)) }
+                } else {
+                    rawAc
+                }
             }
         }
 
         val out = ArrayList<String>(slice.size + 5 + (acLines?.size ?: 0))
         if (acLines != null && curTheme.autocompleteAbove) {
-            lastAcStartRow = out.size
-            lastAcRowCount = acLines.size
-            lastAcBoxStartCol = if (isHorizon) leftMargin else 0
-            lastAcBoxWidth = if (isHorizon) boxW else if (curTheme.autocompleteBg != null) width else if (isBoxed) (width - 2).coerceAtLeast(4) else width
+            lastAcStartRow = out.size + acTopPad
+            lastAcRowCount = acRawCount
+            lastAcBoxStartCol = (if (useMargins) leftMargin else 0) + acSidePad
+            lastAcBoxWidth = acClickW
             out.addAll(acLines)
         }
-        val baseTopBorder = if (isHorizon) wrapHorizonMargin(renderTopBorder(boxW, aboveCount)) else renderTopBorder(width, aboveCount)
+        val baseTopBorder = if (useMargins) wrapHorizonMargin(renderTopBorder(boxW, aboveCount)) else renderTopBorder(width, aboveCount)
         out += if (kineticActive) {
             kinetic.collectRowOverlays(
                 targetRow = 0,
-                minCol = if (isHorizon) leftMargin else 1,
-                maxColInclusive = if (isHorizon) (leftMargin + boxW - 1).coerceAtLeast(leftMargin) else (width - 2).coerceAtLeast(1),
+                minCol = if (isHorizon) leftMargin else leftMargin + 1,
+                maxColInclusive = if (isHorizon) (leftMargin + boxW - 1).coerceAtLeast(leftMargin) else (leftMargin + boxW - 2).coerceAtLeast(leftMargin + 1),
                 palette = kineticPalette,
                 cursorSnap = cursorSnap,
                 cursorCol = cursorScreenCol,
@@ -1698,7 +1736,8 @@ public open class Editor(
             baseTopBorder
         }
 
-        val vBar = if (isBoxed) curTheme.borderColor("│") else ""
+        val vBarLeft = if (isBoxed) (curTheme.leftBorderColor ?: curTheme.borderColor)("│") else ""
+        val vBarRight = if (isBoxed) (curTheme.rightBorderColor ?: curTheme.borderColor)("│") else ""
         val continuationPad = if (promptW > 0) " ".repeat(promptW) else ""
         val promptKick = if (kineticActive) kinetic.promptKickKind() else PromptKickKind.NONE
         val effectivePrompt = if (kineticActive && promptPrefix.isNotEmpty()) {
@@ -1723,17 +1762,17 @@ public open class Editor(
                 return if (width <= 1) truncateToWidth(rowContent, width.coerceAtLeast(0), ellipsis = "")
                 else " " + truncateToWidth(rowContent, width - 1, ellipsis = "")
             }
-            if (width <= 2) {
-                return truncateToWidth(rowContent, width.coerceAtLeast(0), ellipsis = "", pad = true)
+            if (boxW <= 2) {
+                return wrapHorizonMargin(truncateToWidth(rowContent, boxW.coerceAtLeast(0), ellipsis = "", pad = true))
             }
-            val avail = width - 2
+            val avail = boxW - 2
             val innerText = if (avail >= 3) {
                 " " + truncateToWidth(rowContent, avail - 2, ellipsis = "", pad = true) + " "
             } else {
                 truncateToWidth(rowContent, avail, ellipsis = "", pad = true)
             }
             val styledInner = curTheme.surfaceBg?.invoke(innerText) ?: innerText
-            return "$vBar$styledInner$vBar"
+            return wrapHorizonMargin("$vBarLeft$styledInner$vBarRight")
         }
 
         val isEmpty = lines.size == 1 && lines[0].isEmpty()
@@ -1770,12 +1809,12 @@ public open class Editor(
                 out += formatEditorRow(lead + slice[idx])
             }
         }
-        val baseBottomBorder = if (isHorizon) wrapHorizonMargin(renderBottomBorder(boxW, belowCount)) else renderBottomBorder(width, belowCount)
+        val baseBottomBorder = if (useMargins) wrapHorizonMargin(renderBottomBorder(boxW, belowCount)) else renderBottomBorder(width, belowCount)
         out += if (kineticActive) {
             kinetic.collectRowOverlays(
                 targetRow = 2,
-                minCol = if (isHorizon) leftMargin else 1,
-                maxColInclusive = if (isHorizon) (leftMargin + boxW - 1).coerceAtLeast(leftMargin) else (width - 2).coerceAtLeast(1),
+                minCol = if (isHorizon) leftMargin else leftMargin + 1,
+                maxColInclusive = if (isHorizon) (leftMargin + boxW - 1).coerceAtLeast(leftMargin) else (leftMargin + boxW - 2).coerceAtLeast(leftMargin + 1),
                 palette = kineticPalette,
                 cursorSnap = cursorSnap,
                 cursorCol = cursorScreenCol,
@@ -1797,10 +1836,10 @@ public open class Editor(
         }
 
         if (acLines != null && !curTheme.autocompleteAbove) {
-            lastAcStartRow = out.size
-            lastAcRowCount = acLines.size
-            lastAcBoxStartCol = if (isHorizon) leftMargin else 0
-            lastAcBoxWidth = if (isHorizon) boxW else if (curTheme.autocompleteBg != null) width else if (isBoxed) (width - 2).coerceAtLeast(4) else width
+            lastAcStartRow = out.size + acTopPad
+            lastAcRowCount = acRawCount
+            lastAcBoxStartCol = (if (useMargins) leftMargin else 0) + acSidePad
+            lastAcBoxWidth = acClickW
             out.addAll(acLines)
         } else if (acLines == null) {
             lastAcStartRow = -1

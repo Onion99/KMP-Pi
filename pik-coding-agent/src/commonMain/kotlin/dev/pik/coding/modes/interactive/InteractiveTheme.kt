@@ -49,6 +49,25 @@ public enum class PikTuiStyle {
     CLASSIC_BOXED,
 }
 
+/**
+ * Corner and surface framing geometry decoupled from color palette and layout mode:
+ * - [OPEN_ARC]: Direction B (柔弧半开放 · Architectural Open-Arc) — full 4-corner feathered rounded
+ *   frames (`╭─╮│╰─╯`) on interactive/floating surfaces (Composer, Modals, Welcome card,
+ *   Autocomplete) and open-right curved editorial arcs (`╭─` / `│` / `╰─`) on reading-flow blocks
+ *   (User card, Thinking, Code, Diff, Bash, Inspector) to preserve maximum line width.
+ * - [SOFT_ROUNDED]: Direction A (微光圆角绘卷 · Luminous Soft-Rounded) — full 4-corner feathered
+ *   rounded frames across both interactive containers and content cards.
+ * - [MATTE_PILL]: Direction C (磨砂胶囊块 · Half-Block Matte Pill) — borderless `▗▄▖`/`▝▀▘` soft-
+ *   cornered matte surfaces on static content cards with feathered rounded focus containers.
+ * - [SHARP]: Pure orthogonal flat hairlines (`─`, `│`, `▏`) with zero rounded corners.
+ */
+public enum class PikCornerStyle {
+    OPEN_ARC,
+    SOFT_ROUNDED,
+    MATTE_PILL,
+    SHARP,
+}
+
 public data class PikThemePalette(
     val name: String,
     val accentFg: String,
@@ -84,6 +103,7 @@ public data class PikThemePalette(
     val thinkingMaxFg: String = warningFg,
     val trackMutedFg: String = borderDimFg,
     val style: PikTuiStyle = PikTuiStyle.HAIRLINE,
+    val cornerStyle: PikCornerStyle = PikCornerStyle.OPEN_ARC,
     val description: String = "",
     val isLight: Boolean = false,
     val isGrisPalette: Boolean = false,
@@ -372,6 +392,7 @@ public object PikThemePalettes {
         name = "classic-boxed",
         description = "Classic Boxed · GitHub Dark rounded",
         style = PikTuiStyle.CLASSIC_BOXED,
+        cornerStyle = PikCornerStyle.SOFT_ROUNDED,
         isLight = false,
         isGrisPalette = false,
         isNevaPalette = false,
@@ -736,6 +757,14 @@ public object ThemeLoader {
             "classic-boxed", "boxed", "rounded" -> PikTuiStyle.CLASSIC_BOXED
             else -> base.style
         }
+        val cornerName = ((obj["corners"] ?: obj["cornerStyle"]) as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+        val parsedCornerStyle = when (cornerName) {
+            "open-arc", "open", "arc", "b" -> PikCornerStyle.OPEN_ARC
+            "soft-rounded", "rounded", "full", "a" -> PikCornerStyle.SOFT_ROUNDED
+            "matte-pill", "pill", "matte", "c" -> PikCornerStyle.MATTE_PILL
+            "sharp", "none", "flat", "square" -> PikCornerStyle.SHARP
+            else -> base.cornerStyle
+        }
 
         val accentRaw = (colors["accent"] as? JsonPrimitive)?.contentOrNull
         val accent = parseColorToken(accentRaw, isBg = false) ?: base.accentFg
@@ -746,6 +775,7 @@ public object ThemeLoader {
             name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: name,
             description = (obj["description"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: base.description,
             style = parsedStyle,
+            cornerStyle = parsedCornerStyle,
             accentFg = accent,
             accentSoftFg = fg("accentSoft", base.accentSoftFg),
             successFg = fg("success", base.successFg),
@@ -1162,8 +1192,15 @@ public object InteractiveTheme {
             return hit.result
         }
 
-        val built = if (!pal.useFeatheredRules || width <= 3) {
+        val built = if (!pal.useFeatheredRules) {
             val base = fgWrap(pal.borderDimFg, "─".repeat(width))
+            if (bgCode.isEmpty()) base else applyBg(base, bgCode)
+        } else if (width <= 3) {
+            val t = if (peakRatio >= 0.5) peakStrength.coerceIn(0.0, 1.0) else (peakStrength * peakRatio).coerceIn(0.0, 1.0)
+            val r = (midRgb.r + (peakRgb.r - midRgb.r) * t).roundToInt().coerceIn(0, 255)
+            val g = (midRgb.g + (peakRgb.g - midRgb.g) * t).roundToInt().coerceIn(0, 255)
+            val b = (midRgb.b + (peakRgb.b - midRgb.b) * t).roundToInt().coerceIn(0, 255)
+            val base = fgWrap(AnsiColors.fgRgb(r, g, b), "─".repeat(width))
             if (bgCode.isEmpty()) base else applyBg(base, bgCode)
         } else {
             val center = (width - 1) * peakRatio.coerceIn(0.0, 1.0)
@@ -1484,8 +1521,214 @@ public object InteractiveTheme {
     }
 
     /**
-     * Builds the v2 pure-orthogonal [EditorTheme] for the active [PikTuiStyle] and [ThinkingLevel].
-     * Uses unbroken RGB-feathered horizontal hairlines (`BorderStyle.HORIZON`) with zero 4-sided cages.
+     * Paints a border glyph (`╭`, `╮`, `╰`, `╯`, `│`) strictly on [bgCode] (defaulting to
+     * `current.bgCanvas`) so inner surface tints never bleed outside curved rounded arcs.
+     */
+    /**
+     * Elevated frame border foreground for floating modals, rounded autocomplete popups,
+     * composer enclosures, welcome cards, and full-enclosure `SOFT_ROUNDED` blocks.
+     * Uses each theme's medium-contrast `ruleSoftRgb` so floating rounded walls separate
+     * cleanly over live background text without visual drop-outs.
+     */
+    public fun elevatedBorderFg(pal: PikThemePalette = current): String =
+        if (pal.bgCanvas.isEmpty()) pal.borderDimFg
+        else AnsiColors.fgRgb(pal.ruleSoftRgb.r, pal.ruleSoftRgb.g, pal.ruleSoftRgb.b)
+
+    public fun canvasBorderWall(
+        glyph: String,
+        fgCode: String = current.borderDimFg,
+        bgCode: String = current.bgCanvas,
+    ): String {
+        val painted = fgWrap(fgCode, glyph)
+        return if (bgCode.isEmpty()) painted else applyBg(painted, bgCode, defaultFg = "")
+    }
+
+    /**
+     * Renders a complete rounded horizontal frame bar (`╭─ ... ─╮` or `╰─ ... ─╯`) whose corner
+     * glyphs sit strictly on [bgCode] (`bgCanvas`), connected by an RGB-feathered horizontal stroke.
+     */
+    public fun roundedFeatheredBar(
+        width: Int,
+        tl: String,
+        tr: String,
+        peakRgb: RgbColor = current.ruleAccentRgb,
+        leftCornerFg: String = current.borderDimFg,
+        rightCornerFg: String = current.borderDimFg,
+        leftTag: String = "",
+        rightTag: String = "",
+        peakRatio: Double = 0.14,
+        peakStrength: Double = 0.72,
+        bgCode: String = current.bgCanvas,
+        baseRgb: RgbColor = current.ruleMidRgb,
+    ): String {
+        if (width <= 0) return ""
+        if (width == 1) return canvasBorderWall(tl, leftCornerFg, bgCode)
+        val innerW = (width - 2).coerceAtLeast(0)
+        val cLeft = canvasBorderWall(tl, leftCornerFg, bgCode)
+        val cRight = canvasBorderWall(tr, rightCornerFg, bgCode)
+        if (innerW == 0) return cLeft + cRight
+        fun paintFrag(s: String): String = if (bgCode.isEmpty()) s else applyBg(s, bgCode)
+        val lPart = if (leftTag.isNotBlank()) " $leftTag " else ""
+        val rPart = if (rightTag.isNotBlank()) " $rightTag " else ""
+        val lW = visibleWidth(lPart)
+        val rW = visibleWidth(rPart)
+        val edgeColor = baseRgb
+        val mid = when {
+            lPart.isNotEmpty() && rPart.isNotEmpty() && lW + rW + 2 <= innerW -> {
+                val gap = (innerW - 2 - lW - rW).coerceAtLeast(0)
+                featheredRule(1, peakRgb, edgeColor, baseRgb, peakRatio = 1.0, bgCode = bgCode, peakStrength = peakStrength) +
+                    paintFrag(lPart) +
+                    featheredRule(gap, peakRgb, baseRgb, baseRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = peakStrength * 0.65) +
+                    paintFrag(rPart) +
+                    featheredRule(1, baseRgb, edgeColor, baseRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = 0.25)
+            }
+            lPart.isNotEmpty() && lW + 2 <= innerW -> {
+                val rem = (innerW - 1 - lW).coerceAtLeast(0)
+                featheredRule(1, peakRgb, edgeColor, baseRgb, peakRatio = 1.0, bgCode = bgCode, peakStrength = peakStrength) +
+                    paintFrag(lPart) +
+                    featheredRule(rem, peakRgb, edgeColor, baseRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = peakStrength * 0.60)
+            }
+            rPart.isNotEmpty() && rW + 2 <= innerW -> {
+                val rem = (innerW - 1 - rW).coerceAtLeast(0)
+                featheredRule(rem, peakRgb, edgeColor, baseRgb, peakRatio = 1.0, bgCode = bgCode, peakStrength = peakStrength * 0.60) +
+                    paintFrag(rPart) +
+                    featheredRule(1, baseRgb, edgeColor, baseRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = 0.25)
+            }
+            lPart.isNotEmpty() && innerW >= 4 -> {
+                val clipped = truncateToWidth(lPart, (innerW - 2).coerceAtLeast(1))
+                val rem = (innerW - 1 - visibleWidth(clipped)).coerceAtLeast(0)
+                featheredRule(1, peakRgb, edgeColor, baseRgb, peakRatio = 1.0, bgCode = bgCode, peakStrength = peakStrength) +
+                    paintFrag(clipped) +
+                    featheredRule(rem, peakRgb, edgeColor, baseRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = 0.35)
+            }
+            else -> featheredRule(
+                width = innerW,
+                peakRgb = peakRgb,
+                edgeRgb = edgeColor,
+                midRgb = baseRgb,
+                peakRatio = peakRatio,
+                peakSpread = 0.46,
+                bgCode = bgCode,
+                peakStrength = peakStrength,
+            )
+        }
+        return cLeft + mid + cRight
+    }
+
+    /**
+     * Renders an open-right curved top arc (`╭─ <leftTag> ─────`) tapering cleanly into [bgCode].
+     */
+    public fun openArcTopRule(
+        width: Int,
+        cornerFg: String = current.borderDimFg,
+        peakRgb: RgbColor = current.ruleSoftRgb,
+        leftTag: String = "",
+        peakStrength: Double = 0.48,
+        bgCode: String = current.bgCanvas,
+    ): String {
+        if (width <= 0) return ""
+        val pal = current
+        if (width <= 2) return canvasBorderWall("╭" + "─".repeat((width - 1).coerceAtLeast(0)), cornerFg, bgCode)
+        fun paintFrag(s: String): String = if (bgCode.isEmpty()) s else applyBg(s, bgCode)
+        if (leftTag.isBlank()) {
+            val lead = canvasBorderWall("╭", cornerFg, bgCode)
+            val tailW = (width - 1).coerceAtLeast(0)
+            return lead + featheredRule(tailW, peakRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = peakStrength)
+        }
+        val lead = canvasBorderWall("╭─", cornerFg, bgCode)
+        val tagPart = " $leftTag "
+        val tagW = visibleWidth(tagPart)
+        val avail = (width - 2).coerceAtLeast(1)
+        return if (tagW < avail) {
+            val tailW = (avail - tagW).coerceAtLeast(0)
+            lead + paintFrag(tagPart) + featheredRule(tailW, peakRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = peakStrength)
+        } else {
+            lead + paintFrag(truncateToWidth(tagPart, avail))
+        }
+    }
+
+    /**
+     * Renders an open-right curved bottom arc (`╰─────────────`) tapering cleanly into [bgCode].
+     */
+    public fun openArcBottomRule(
+        width: Int,
+        cornerFg: String = current.borderDimFg,
+        peakRgb: RgbColor = current.ruleSoftRgb,
+        peakStrength: Double = 0.30,
+        bgCode: String = current.bgCanvas,
+    ): String {
+        if (width <= 0) return ""
+        val pal = current
+        val lead = canvasBorderWall("╰", cornerFg, bgCode)
+        val tailW = (width - 1).coerceAtLeast(0)
+        if (tailW == 0) return lead
+        return lead + featheredRule(tailW, peakRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.0, bgCode = bgCode, peakStrength = peakStrength)
+    }
+
+    /**
+     * Renders a Unicode half-block chamfered top/bottom cap (`▗▄▖` / `▝▀▘`) for [PikCornerStyle.MATTE_PILL].
+     */
+    public fun mattePillTop(width: Int, surfaceBgSgr: String, bgCode: String = current.bgCanvas): String {
+        if (width <= 0) return ""
+        val rgb = parseAnsiBgRgb(surfaceBgSgr) ?: return canvasBlank(width)
+        val fgCode = AnsiColors.fgRgb(rgb.r, rgb.g, rgb.b)
+        val glyphs = if (width == 1) "▄" else "▗" + "▄".repeat((width - 2).coerceAtLeast(0)) + "▖"
+        return canvasBorderWall(glyphs, fgCode, bgCode)
+    }
+
+    public fun mattePillBottom(width: Int, surfaceBgSgr: String, bgCode: String = current.bgCanvas): String {
+        if (width <= 0) return ""
+        val rgb = parseAnsiBgRgb(surfaceBgSgr) ?: return canvasBlank(width)
+        val fgCode = AnsiColors.fgRgb(rgb.r, rgb.g, rgb.b)
+        val glyphs = if (width == 1) "▀" else "▝" + "▀".repeat((width - 2).coerceAtLeast(0)) + "▘"
+        return canvasBorderWall(glyphs, fgCode, bgCode)
+    }
+
+    public fun roundedModalTopBorder(width: Int, titleLeft: String?, titleRight: String?): String {
+        val pal = current
+        val strength = when {
+            pal.isGrisPalette -> 0.80
+            pal.isNevaPalette -> 0.80
+            else -> 0.68
+        }
+        return roundedFeatheredBar(
+            width = width,
+            tl = "╭",
+            tr = "╮",
+            peakRgb = pal.ruleAccentRgb,
+            leftCornerFg = pal.accentSoftFg,
+            rightCornerFg = elevatedBorderFg(pal),
+            leftTag = titleLeft.orEmpty(),
+            rightTag = titleRight.orEmpty(),
+            peakRatio = 0.14,
+            peakStrength = strength,
+            bgCode = pal.bgCanvas,
+            baseRgb = pal.ruleSoftRgb,
+        )
+    }
+
+    public fun roundedModalBottomBorder(width: Int): String {
+        val pal = current
+        val wallFg = elevatedBorderFg(pal)
+        return roundedFeatheredBar(
+            width = width,
+            tl = "╰",
+            tr = "╯",
+            peakRgb = pal.ruleSoftRgb,
+            leftCornerFg = wallFg,
+            rightCornerFg = wallFg,
+            peakRatio = 0.5,
+            peakStrength = 0.55,
+            bgCode = pal.bgCanvas,
+            baseRgb = pal.ruleSoftRgb,
+        )
+    }
+
+    /**
+     * Builds the [EditorTheme] for the active [PikTuiStyle], [PikCornerStyle], and [ThinkingLevel].
+     * Rounded corner styles (`OPEN_ARC`, `SOFT_ROUNDED`, `MATTE_PILL`) use inset/centered
+     * `BorderStyle.ROUNDED` frames with RGB-feathered top/bottom arcs, `bgCanvas` corner isolation,
+     * and rounded autocomplete popups; `SHARP` retains flat `BorderStyle.HORIZON`.
      */
     public fun editorTheme(
         level: ThinkingLevel,
@@ -1494,7 +1737,6 @@ public object InteractiveTheme {
         externalFooterRenderer: ((width: Int) -> String?)? = null,
     ): EditorTheme {
         val pal = current
-        val stageRgb = if (isBashMode) pal.bashRgb else chapterRgb(level)
         val stageBorderFn: (String) -> String = if (isBashMode) ::bashBorder else thinkingBorder(level)
         val stageFgCode = if (isBashMode) {
             pal.bashBorderFg
@@ -1506,6 +1748,120 @@ public object InteractiveTheme {
                 ThinkingLevel.HIGH -> pal.thinkingHighFg
                 ThinkingLevel.XHIGH, ThinkingLevel.MAX -> pal.thinkingMaxFg
             }
+        }
+
+        val canvasBgFn: (String) -> String = { s ->
+            val bg = current.bgCanvas
+            if (bg.isEmpty()) s else applyBg(s, bg)
+        }
+        val surfaceBgFn: (String) -> String = { s ->
+            val bg = current.bgComposer
+            if (bg.isEmpty()) s else applyBg(s, bg)
+        }
+        val acBgFn: (String) -> String = { s ->
+            val bg = current.bgModal
+            if (bg.isEmpty()) s else applyBg(s, bg)
+        }
+
+        if (pal.style == PikTuiStyle.CLASSIC_BOXED) {
+            return EditorTheme(
+                borderColor = stageBorderFn,
+                selectList = selectListTheme(),
+                borderStyle = BorderStyle.ROUNDED,
+                surfaceBg = surfaceBgFn,
+                promptPrefix = if (isBashMode) AnsiColors.bold(fgWrap(pal.bashBorderFg, "!")) + " " else AnsiColors.bold(fgWrap(pal.accentFg, "›")) + " ",
+                placeholderStyle = { muted(it) },
+                autocompleteAbove = autocompleteAbove,
+                autocompleteBg = acBgFn,
+                kineticPalette = editorKineticPalette(isBashMode),
+            )
+        }
+
+        if (pal.cornerStyle != PikCornerStyle.SHARP) {
+            val roundedTopRenderer: (Int, String, String) -> String = { boxW, leftLabel, rightLabel ->
+                val livePal = current
+                val liveRgb = if (isBashMode) livePal.bashRgb else chapterRgb(level)
+                val liveStageFg = if (isBashMode) livePal.bashBorderFg else when (level) {
+                    ThinkingLevel.OFF -> livePal.borderDimFg
+                    ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> livePal.thinkingLowFg
+                    ThinkingLevel.MEDIUM -> livePal.thinkingMediumFg
+                    ThinkingLevel.HIGH -> livePal.thinkingHighFg
+                    ThinkingLevel.XHIGH, ThinkingLevel.MAX -> livePal.thinkingMaxFg
+                }
+                val strength = when {
+                    livePal.isGrisPalette -> 0.84
+                    livePal.isNevaPalette -> 0.82
+                    else -> 0.72
+                }
+                roundedFeatheredBar(
+                    width = boxW,
+                    tl = "╭",
+                    tr = "╮",
+                    peakRgb = liveRgb,
+                    leftCornerFg = liveStageFg.ifEmpty { livePal.accentFg },
+                    rightCornerFg = elevatedBorderFg(livePal),
+                    leftTag = leftLabel,
+                    rightTag = rightLabel,
+                    peakRatio = if (livePal.style == PikTuiStyle.MONOLITH) 0.5 else 0.14,
+                    peakStrength = strength,
+                    bgCode = livePal.bgCanvas,
+                    baseRgb = livePal.ruleSoftRgb,
+                )
+            }
+            val roundedBottomRenderer: (Int, Int) -> String = { boxW, belowCount ->
+                val livePal = current
+                val belowTag = if (belowCount > 0 && boxW >= 18) muted("↓ $belowCount more") else ""
+                roundedFeatheredBar(
+                    width = boxW,
+                    tl = "╰",
+                    tr = "╯",
+                    peakRgb = livePal.ruleSoftRgb,
+                    leftCornerFg = livePal.accentSoftFg,
+                    rightCornerFg = elevatedBorderFg(livePal),
+                    leftTag = belowTag,
+                    peakRatio = 0.14,
+                    peakStrength = 0.48,
+                    bgCode = livePal.bgCanvas,
+                    baseRgb = livePal.ruleSoftRgb,
+                )
+            }
+            val leftWallFn: (String) -> String = { s ->
+                val livePal = current
+                val liveFg = if (isBashMode) livePal.bashBorderFg else when (level) {
+                    ThinkingLevel.OFF -> livePal.borderDimFg
+                    ThinkingLevel.MINIMAL, ThinkingLevel.LOW -> livePal.thinkingLowFg
+                    ThinkingLevel.MEDIUM -> livePal.thinkingMediumFg
+                    ThinkingLevel.HIGH -> livePal.thinkingHighFg
+                    ThinkingLevel.XHIGH, ThinkingLevel.MAX -> livePal.thinkingMaxFg
+                }
+                canvasBorderWall(s, liveFg.ifEmpty { livePal.accentFg }, livePal.bgCanvas)
+            }
+            val rightWallFn: (String) -> String = { s ->
+                val livePal = current
+                canvasBorderWall(s, elevatedBorderFg(livePal), livePal.bgCanvas)
+            }
+            return EditorTheme(
+                borderColor = stageBorderFn,
+                selectList = selectListTheme(),
+                borderStyle = BorderStyle.ROUNDED,
+                surfaceBg = surfaceBgFn,
+                promptPrefix = if (isBashMode) AnsiColors.bold(fgWrap(pal.bashBorderFg, "!")) + " " else AnsiColors.bold(fgWrap(stageFgCode.ifEmpty { pal.accentFg }, "›")) + " ",
+                placeholderStyle = { muted(it) },
+                autocompleteAbove = autocompleteAbove,
+                autocompleteBg = acBgFn,
+                kineticPalette = editorKineticPalette(isBashMode),
+                horizontalInset = 2,
+                maxContentWidth = if (pal.style == PikTuiStyle.MONOLITH) MONOLITH_MAX_COL else null,
+                canvasBg = canvasBgFn,
+                leftEdgeAccent = "",
+                topBorderRenderer = roundedTopRenderer,
+                bottomBorderRenderer = roundedBottomRenderer,
+                externalFooterRenderer = externalFooterRenderer,
+                leftBorderColor = leftWallFn,
+                rightBorderColor = rightWallFn,
+                autocompleteRounded = true,
+                autocompleteBorderColor = rightWallFn,
+            )
         }
 
         val topRenderer: (Int, String, String) -> String = { boxW, leftLabel, rightLabel ->
@@ -1529,31 +1885,7 @@ public object InteractiveTheme {
             )
         }
 
-        val canvasBgFn: (String) -> String = { s ->
-            val bg = current.bgCanvas
-            if (bg.isEmpty()) s else applyBg(s, bg)
-        }
-        val surfaceBgFn: (String) -> String = { s ->
-            val bg = current.bgComposer
-            if (bg.isEmpty()) s else applyBg(s, bg)
-        }
-        val acBgFn: (String) -> String = { s ->
-            val bg = current.bgModal
-            if (bg.isEmpty()) s else applyBg(s, bg)
-        }
-
         return when (pal.style) {
-            PikTuiStyle.CLASSIC_BOXED -> EditorTheme(
-                borderColor = stageBorderFn,
-                selectList = selectListTheme(),
-                borderStyle = BorderStyle.ROUNDED,
-                surfaceBg = surfaceBgFn,
-                promptPrefix = if (isBashMode) AnsiColors.bold(fgWrap(pal.bashBorderFg, "!")) + " " else AnsiColors.bold(fgWrap(pal.accentFg, "›")) + " ",
-                placeholderStyle = { muted(it) },
-                autocompleteAbove = autocompleteAbove,
-                autocompleteBg = acBgFn,
-                kineticPalette = editorKineticPalette(isBashMode),
-            )
             PikTuiStyle.HAIRLINE -> EditorTheme(
                 borderColor = stageBorderFn,
                 selectList = selectListTheme(),
@@ -1590,7 +1922,7 @@ public object InteractiveTheme {
                 bottomBorderRenderer = bottomRenderer,
                 externalFooterRenderer = externalFooterRenderer,
             )
-            PikTuiStyle.MONOLITH -> EditorTheme(
+            PikTuiStyle.MONOLITH, PikTuiStyle.CLASSIC_BOXED -> EditorTheme(
                 borderColor = stageBorderFn,
                 selectList = selectListTheme(),
                 borderStyle = BorderStyle.HORIZON,
@@ -1719,60 +2051,128 @@ public object InteractiveTheme {
             codeBlockBorder = { borderSubtle(it) },
             codeBlockHeader = { lang, innerW ->
                 val boxW = innerW.coerceAtLeast(8)
-                when (current.style) {
-                    PikTuiStyle.CLASSIC_BOXED -> {
-                        val langTag = if (lang.isNotEmpty()) " ${fgWrap(current.accentFg, lang)} " else ""
+                val pal = current
+                when {
+                    pal.style == PikTuiStyle.CLASSIC_BOXED -> {
+                        val langTag = if (lang.isNotEmpty()) " ${fgWrap(pal.accentFg, lang)} " else ""
                         val dashes = (boxW - 2 - visibleWidth(langTag)).coerceAtLeast(0)
                         borderSubtle("╭─") + langTag + borderSubtle("─".repeat(dashes))
                     }
-                    PikTuiStyle.WATERCOLOR -> {
-                        val tag = if (lang.isNotEmpty()) AnsiColors.italic(muted("$lang  ")) else ""
-                        fillSurface(spreadLeftRight("  ", tag, boxW), boxW, current.bgSurface2)
+                    pal.cornerStyle == PikCornerStyle.OPEN_ARC -> {
+                        val langStyled = if (lang.isNotEmpty()) fgWrap(pal.dirFg, lang) else ""
+                        openArcTopRule(
+                            width = boxW,
+                            cornerFg = pal.borderDimFg,
+                            peakRgb = pal.ruleSoftRgb,
+                            leftTag = langStyled,
+                            peakStrength = 0.48,
+                        )
                     }
-                    PikTuiStyle.MONOLITH -> {
+                    pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED -> {
+                        val langStyled = if (lang.isNotEmpty()) fgWrap(pal.dirFg, lang) else ""
+                        val wallFg = elevatedBorderFg(pal)
+                        roundedFeatheredBar(
+                            width = boxW,
+                            tl = "╭",
+                            tr = "╮",
+                            peakRgb = pal.ruleSoftRgb,
+                            leftCornerFg = wallFg,
+                            rightCornerFg = wallFg,
+                            rightTag = langStyled,
+                            peakRatio = 0.85,
+                            peakStrength = 0.55,
+                            baseRgb = pal.ruleSoftRgb,
+                        )
+                    }
+                    pal.cornerStyle == PikCornerStyle.MATTE_PILL -> {
+                        mattePillTop(boxW, pal.bgSurface2)
+                    }
+                    pal.style == PikTuiStyle.WATERCOLOR -> {
+                        val tag = if (lang.isNotEmpty()) AnsiColors.italic(muted("$lang  ")) else ""
+                        fillSurface(spreadLeftRight("  ", tag, boxW), boxW, pal.bgSurface2)
+                    }
+                    pal.style == PikTuiStyle.MONOLITH -> {
                         if (lang.isEmpty()) {
-                            featheredRule(boxW, current.ruleSoftRgb, current.ruleEdgeRgb, current.ruleMidRgb, peakRatio = 0.5, peakStrength = 0.55)
+                            featheredRule(boxW, pal.ruleSoftRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.5, peakStrength = 0.55)
                         } else {
-                            val prefix = borderSubtle("── ") + fgWrap(current.dirFg, "$lang ")
+                            val prefix = borderSubtle("── ") + fgWrap(pal.dirFg, "$lang ")
                             val rem = (boxW - visibleWidth(prefix)).coerceAtLeast(0)
-                            val rule = featheredRule(rem, current.ruleSoftRgb, current.ruleEdgeRgb, current.ruleMidRgb, peakRatio = 0.0, peakStrength = 0.45)
+                            val rule = featheredRule(rem, pal.ruleSoftRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.0, peakStrength = 0.45)
                             val combined = prefix + rule
-                            if (current.bgCanvas.isEmpty()) combined else applyBg(combined, current.bgCanvas)
+                            if (pal.bgCanvas.isEmpty()) combined else applyBg(combined, pal.bgCanvas)
                         }
                     }
-                    PikTuiStyle.HAIRLINE -> {
+                    else -> {
                         if (lang.isEmpty()) {
-                            featheredRule(boxW, current.ruleSoftRgb, current.ruleEdgeRgb, current.ruleMidRgb, peakRatio = 0.5, peakStrength = 0.50)
+                            featheredRule(boxW, pal.ruleSoftRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.5, peakStrength = 0.50)
                         } else {
-                            val tag = " " + fgWrap(current.dirFg, lang)
+                            val tag = " " + fgWrap(pal.dirFg, lang)
                             val ruleW = (boxW - visibleWidth(tag)).coerceAtLeast(2)
-                            val rule = featheredRule(ruleW, current.ruleSoftRgb, current.ruleEdgeRgb, current.ruleMidRgb, peakRatio = 0.9, peakStrength = 0.65)
-                            rule + if (current.bgCanvas.isEmpty()) tag else applyBg(tag, current.bgCanvas)
+                            val rule = featheredRule(ruleW, pal.ruleSoftRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.9, peakStrength = 0.65)
+                            rule + if (pal.bgCanvas.isEmpty()) tag else applyBg(tag, pal.bgCanvas)
                         }
                     }
                 }
             },
             codeBlockFooter = { innerW ->
                 val boxW = innerW.coerceAtLeast(8)
-                when (current.style) {
-                    PikTuiStyle.CLASSIC_BOXED -> borderSubtle("╰" + "─".repeat((boxW - 1).coerceAtLeast(1)))
-                    PikTuiStyle.WATERCOLOR -> fillSurface("", boxW, current.bgSurface2)
-                    PikTuiStyle.HAIRLINE, PikTuiStyle.MONOLITH ->
-                        featheredRule(boxW, current.ruleSoftRgb, current.ruleEdgeRgb, current.ruleMidRgb, peakRatio = 0.5, peakStrength = 0.45)
+                val pal = current
+                when {
+                    pal.style == PikTuiStyle.CLASSIC_BOXED -> borderSubtle("╰" + "─".repeat((boxW - 1).coerceAtLeast(1)))
+                    pal.cornerStyle == PikCornerStyle.OPEN_ARC -> openArcBottomRule(boxW, pal.borderDimFg, pal.ruleSoftRgb, peakStrength = 0.30)
+                    pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED -> {
+                        val wallFg = elevatedBorderFg(pal)
+                        roundedFeatheredBar(
+                            width = boxW,
+                            tl = "╰",
+                            tr = "╯",
+                            peakRgb = pal.ruleSoftRgb,
+                            leftCornerFg = wallFg,
+                            rightCornerFg = wallFg,
+                            peakRatio = 0.5,
+                            peakStrength = 0.42,
+                            baseRgb = pal.ruleSoftRgb,
+                        )
+                    }
+                    pal.cornerStyle == PikCornerStyle.MATTE_PILL -> mattePillBottom(boxW, pal.bgSurface2)
+                    pal.style == PikTuiStyle.WATERCOLOR -> fillSurface("", boxW, pal.bgSurface2)
+                    else -> featheredRule(boxW, pal.ruleSoftRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.5, peakStrength = 0.45)
                 }
             },
             codeBlockLinePrefix = {
-                if (current.style == PikTuiStyle.CLASSIC_BOXED) borderSubtle("│") else ""
+                val pal = current
+                when {
+                    pal.style == PikTuiStyle.CLASSIC_BOXED -> borderSubtle("│")
+                    pal.cornerStyle == PikCornerStyle.OPEN_ARC -> canvasBorderWall("│", pal.borderDimFg)
+                    pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED -> canvasBorderWall("│", elevatedBorderFg(pal))
+                    else -> ""
+                }
             },
             codeBlockLineBg = { styledCode, codeW ->
-                val pad = if (current.style == PikTuiStyle.CLASSIC_BOXED) " " else "  "
-                val targetW = (codeW - pad.length).coerceAtLeast(4)
-                val inner = pad + truncateToWidth(styledCode, targetW, ellipsis = "", pad = true)
-                applyBg(inner, current.bgSurface2, current.codeBlockDefaultFg.ifEmpty { current.fgPrimary })
+                val pal = current
+                val defFg = pal.codeBlockDefaultFg.ifEmpty { pal.fgPrimary }
+                when {
+                    pal.style != PikTuiStyle.CLASSIC_BOXED && pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED && codeW >= 5 -> {
+                        val innerW = (codeW - 1).coerceAtLeast(4)
+                        val inner = " " + truncateToWidth(styledCode, (innerW - 1).coerceAtLeast(3), ellipsis = "", pad = true)
+                        applyBg(inner, pal.bgSurface2, defFg) + canvasBorderWall("│", elevatedBorderFg(pal))
+                    }
+                    else -> {
+                        val pad = if (pal.style == PikTuiStyle.CLASSIC_BOXED) " " else "  "
+                        val targetW = (codeW - pad.length).coerceAtLeast(4)
+                        val inner = pad + truncateToWidth(styledCode, targetW, ellipsis = "", pad = true)
+                        applyBg(inner, pal.bgSurface2, defFg)
+                    }
+                }
             },
             quote = { AnsiColors.italic(secondary(it)) },
             quoteBorder = {
-                if (current.style == PikTuiStyle.CLASSIC_BOXED) borderSubtle(it) else accentSoft("▏ ")
+                val pal = current
+                when {
+                    pal.style == PikTuiStyle.CLASSIC_BOXED -> borderSubtle(it)
+                    pal.cornerStyle == PikCornerStyle.OPEN_ARC || pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED -> accentSoft("│ ")
+                    else -> accentSoft("▏ ")
+                }
             },
             listBullet = {
                 when {

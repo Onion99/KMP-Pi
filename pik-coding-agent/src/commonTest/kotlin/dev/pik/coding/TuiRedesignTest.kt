@@ -25,6 +25,7 @@ import dev.pik.coding.modes.interactive.InteractiveTheme
 import dev.pik.coding.modes.interactive.ModelSelectorItem
 import dev.pik.coding.modes.interactive.ModelSelectorModal
 import dev.pik.coding.modes.interactive.ModelSelectorScope
+import dev.pik.coding.modes.interactive.PikCornerStyle
 import dev.pik.coding.modes.interactive.PikThemePalettes
 import dev.pik.coding.modes.interactive.PikTuiStyle
 import dev.pik.coding.modes.interactive.SystemNoticeComponent
@@ -812,12 +813,13 @@ class TuiRedesignTest {
             vt.sendText("Refactor theme tokens\r")
             advanceUntilIdle()
 
-            // Verify all 6 built-in themes render cleanly at 44x14, 80x24, 128x32 with zero ugly ornamental glyphs or rounded cages
-            val bannedOrnaments = listOf("◆", "◇", "◈", "✧", "✦", "◦", "╭", "╰", "▎", "┆")
+            // Verify all 6 built-in themes render cleanly at 44x14, 80x24, 128x32 with first-class rounded corners and zero ugly ornamental glyphs
+            val bannedOrnaments = listOf("◆", "◇", "◈", "✧", "✦", "◦", "▎", "┆")
             for (themeName in listOf("dark", "light", "minimal", "gris-nocturne", "gris-watercolor", "gris-monolith")) {
                 vt.sendText("/theme $themeName\r")
                 advanceUntilIdle()
                 assertEquals(themeName, InteractiveTheme.current.name)
+                assertEquals(PikCornerStyle.OPEN_ARC, InteractiveTheme.current.cornerStyle)
                 for ((cols, rows) in listOf(44 to 14, 80 to 24, 128 to 32)) {
                     vt.resize(cols, rows)
                     mode.tui.renderNow(force = true)
@@ -825,8 +827,9 @@ class TuiRedesignTest {
                     assertTrue(rendered.all { visibleWidth(it) <= cols }, "Overflow in $themeName at ${cols}x$rows")
                     assertTrue(rendered.none { CURSOR_MARKER in it || FAKE_CURSOR_START in it }, "Leaked cursor marker in $themeName at ${cols}x$rows")
                     val plain = vt.plainScreenText()
+                    assertTrue("╭" in plain && "╰" in plain, "Rounded corner arcs expected in $themeName at ${cols}x$rows:\n$plain")
                     for (sym in bannedOrnaments) {
-                        assertFalse(sym in plain, "Banned ornamental/cage glyph '$sym' appeared in $themeName at ${cols}x$rows:\n$plain")
+                        assertFalse(sym in plain, "Banned ornamental glyph '$sym' appeared in $themeName at ${cols}x$rows:\n$plain")
                     }
                 }
             }
@@ -1166,6 +1169,151 @@ class TuiRedesignTest {
 
             mode.requestExit(0)
             assertEquals(0, job.await())
+            session.close()
+        } finally {
+            InteractiveTheme.applyTheme(prevTheme)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun cornerStylePropertySupportsAllVariantsJsonConfigAndZeroOuterCornerBleed() = runTest {
+        val prevTheme = InteractiveTheme.current
+        try {
+            // 1. JSON theme loader parses `corners` / `cornerStyle` cleanly across all 4 variants
+            assertEquals(PikCornerStyle.OPEN_ARC, ThemeLoader.parseThemeJson("t1", """{"extends":"dark","corners":"open-arc"}""")?.cornerStyle)
+            assertEquals(PikCornerStyle.SOFT_ROUNDED, ThemeLoader.parseThemeJson("t2", """{"extends":"dark","corners":"soft-rounded"}""")?.cornerStyle)
+            assertEquals(PikCornerStyle.MATTE_PILL, ThemeLoader.parseThemeJson("t3", """{"extends":"light","corners":"matte-pill"}""")?.cornerStyle)
+            assertEquals(PikCornerStyle.SHARP, ThemeLoader.parseThemeJson("t4", """{"extends":"dark","cornerStyle":"sharp"}""")?.cornerStyle)
+
+            val fs = InMemoryFileSystem("/workspace")
+            val model = demoModel("claude-opus-4-6", "anthropic")
+            val session = createAgentSession(
+                CreateAgentSessionOptions(
+                    cwd = "/workspace",
+                    agentDir = "/agent",
+                    model = model,
+                    thinkingLevel = ThinkingLevel.HIGH,
+                    noTools = true,
+                    enableMcp = false,
+                    sessionManager = SessionManager.inMemory("/workspace", fs),
+                    settingsManager = SettingsManager.inMemory(),
+                    fs = fs,
+                ),
+            )
+
+            // 2. All 4 corner styles render cleanly across every interactive component with zero width overflow
+            val user = UserMessageComponent("Check rounded cards and open arcs")
+            val asst = AssistantMessageComponent(
+                AssistantMessage(
+                    content = listOf(
+                        ThinkingContent("Tracing rounded arc alignment"),
+                        TextContent("Updated `cornerStyle`:\n\n```kotlin\nval radius = 1\n```"),
+                    ),
+                    api = KnownApi.FAUX,
+                    provider = "anthropic",
+                    model = "claude-opus-4-6",
+                    stopReason = StopReason.STOP,
+                ),
+                showThinking = true,
+            )
+            val editTool = ToolExecutionComponent("t1", "edit", buildJsonObject { put("path", "Theme.kt") }).apply {
+                complete(
+                    AgentToolResult(
+                        listOf(TextContent("ok")),
+                        details = buildJsonObject { put("diff", "@@ -1,2 +1,2 @@\n-val x = 1\n+val x = 2") },
+                    ),
+                    isError = false,
+                )
+            }
+            val bash = BashExecutionComponent("echo rounded", excludedFromContext = false).apply {
+                setResult(ProcessResult("line1\nline2\n", exitCode = 0))
+            }
+            val inspector = InspectorPanelComponent(session, { true }, { false }, { emptyList() })
+
+            for (corner in PikCornerStyle.entries) {
+                for (base in listOf(PikThemePalettes.DARK, PikThemePalettes.LIGHT)) {
+                    val pal = base.copy(cornerStyle = corner)
+                    InteractiveTheme.applyTheme(pal)
+                    for (w in listOf(44, 80, 110)) {
+                        for (lines in listOf(user.render(w), asst.render(w), editTool.render(w), bash.render(w))) {
+                            assertTrue(lines.all { visibleWidth(it) <= w }, "Overflow in ${pal.name}/$corner at width $w")
+                        }
+                    }
+                    val inspLines = inspector.render(34, 24)
+                    assertTrue(inspLines.all { visibleWidth(it) <= 34 }, "Inspector overflow in ${pal.name}/$corner")
+                    val allPlain = (user.render(84) + asst.render(84) + editTool.render(84) + bash.render(84) + inspLines)
+                        .joinToString("\n") { stripAnsi(it) }
+                    when (corner) {
+                        PikCornerStyle.OPEN_ARC -> {
+                            assertTrue("╭" in allPlain && "╰" in allPlain, "OPEN_ARC must render curved arcs:\n$allPlain")
+                            assertFalse("╮" in allPlain, "OPEN_ARC content cards must stay open on right:\n$allPlain")
+                        }
+                        PikCornerStyle.SOFT_ROUNDED -> {
+                            assertTrue("╭" in allPlain && "╮" in allPlain && "╰" in allPlain && "╯" in allPlain)
+                        }
+                        PikCornerStyle.MATTE_PILL -> {
+                            assertTrue("▗" in allPlain && "▄" in allPlain && "▝" in allPlain && "▀" in allPlain)
+                        }
+                        PikCornerStyle.SHARP -> {
+                            assertFalse("╭" in allPlain && "╰" in allPlain)
+                        }
+                    }
+                }
+            }
+
+            // 3. Zero outer corner background bleed: rounded corner glyphs (`╭╮╰╯`) sit strictly on bgCanvas
+            fun assertRoundedCornersUseCanvasBg(pal: dev.pik.coding.modes.interactive.PikThemePalette, lines: List<String>) {
+                val expectedBg = pal.bgCanvas
+                val forbiddenBgs = setOf(pal.bgSurface1, pal.bgSurface2, pal.bgComposer, pal.bgModal).filter { it.isNotEmpty() }.toSet()
+                for (line in lines) {
+                    var activeBg = ""
+                    var i = 0
+                    while (i < line.length) {
+                        val ch = line[i]
+                        if (ch == '\u001B' && i + 1 < line.length && line[i + 1] == '[') {
+                            var j = i + 2
+                            while (j < line.length && line[j].code !in 0x40..0x7E) j++
+                            if (j < line.length && line[j] == 'm') {
+                                val seq = line.substring(i, j + 1)
+                                when {
+                                    seq == "\u001B[0m" || seq == "\u001B[m" || seq == "\u001B[49m" -> activeBg = ""
+                                    seq.startsWith("\u001B[48;") -> activeBg = seq
+                                }
+                            }
+                            i = (j + 1).coerceAtMost(line.length)
+                            continue
+                        }
+                        if (ch == '╭' || ch == '╮' || ch == '╰' || ch == '╯') {
+                            assertFalse(
+                                activeBg in forbiddenBgs,
+                                "${pal.name}: corner '$ch' leaked inner surface bg '$activeBg' instead of canvas '$expectedBg'",
+                            )
+                        }
+                        i++
+                    }
+                }
+            }
+
+            for (pal in listOf(PikThemePalettes.DARK, PikThemePalettes.LIGHT)) {
+                InteractiveTheme.applyTheme(pal)
+                val vt = VirtualTerminal(columns = 120, rows = 30)
+                val mode = InteractiveMode(
+                    session = session,
+                    terminal = vt,
+                    options = InteractiveModeOptions(tuiMode = TuiMode.FULLSCREEN, connectMcpOnStart = false),
+                    parentScope = this,
+                )
+                val job = async { mode.run() }
+                advanceUntilIdle()
+                assertRoundedCornersUseCanvasBg(pal, vt.getRenderedLines())
+                // Open floating rounded modal and verify its corners sit on bgCanvas too
+                vt.sendInput("\u000B")
+                advanceUntilIdle()
+                assertRoundedCornersUseCanvasBg(pal, vt.getRenderedLines())
+                mode.requestExit(0)
+                job.await()
+            }
             session.close()
         } finally {
             InteractiveTheme.applyTheme(prevTheme)

@@ -429,36 +429,79 @@ public class WelcomeBannerComponent(
             val innerLeftPad = ((colW - cardW) / 2).coerceAtLeast(0)
             val totalLeft = colL + innerLeftPad
             val totalRight = (width - totalLeft - cardW).coerceAtLeast(0)
-            val isWatercolor = InteractiveTheme.current.style == PikTuiStyle.WATERCOLOR
-            val cardBg = if (isWatercolor) InteractiveTheme.current.bgSurface2 else InteractiveTheme.current.bgCanvas
-
-            fun cardRow(content: String): String {
-                val inner = InteractiveTheme.fillSurface("  $content", cardW, cardBg)
-                return InteractiveTheme.wrapWithColumnMargins(inner, totalLeft, totalRight)
+            val pal = InteractiveTheme.current
+            val isWatercolor = pal.style == PikTuiStyle.WATERCOLOR
+            val isRounded = pal.cornerStyle != PikCornerStyle.SHARP
+            val cardBg = if (isRounded || isWatercolor) {
+                pal.bgSurface2.ifEmpty { pal.bgCanvas }
+            } else {
+                pal.bgCanvas
             }
-
-            val topRule = InteractiveTheme.wrapWithColumnMargins(
-                InteractiveTheme.featheredRule(cardW, peakRgb = stageRgb, peakRatio = 0.5, peakStrength = if (InteractiveTheme.current.isGrisPalette) 0.68 else 0.52),
-                totalLeft,
-                totalRight,
-            )
-            val botRule = InteractiveTheme.wrapWithColumnMargins(
-                InteractiveTheme.featheredRule(cardW, peakRgb = InteractiveTheme.current.ruleSoftRgb, peakRatio = 0.5, peakStrength = 0.45),
-                totalLeft,
-                totalRight,
-            )
             val titleRow = AnsiColors.bold(InteractiveTheme.primary("pik")) + InteractiveTheme.muted(S.welcomeReady)
-            buildList {
-                add(blank)
-                if (!isWatercolor) add(topRule) else add(cardRow(""))
-                add(cardRow(titleRow))
-                add(
-                    cardRow(
-                        InteractiveTheme.secondary(S.welcomeStartCodingPrefix) +
-                            InteractiveTheme.primary("${model.provider}/${model.id}"),
+            val modelRow = InteractiveTheme.secondary(S.welcomeStartCodingPrefix) +
+                InteractiveTheme.primary("${model.provider}/${model.id}")
+
+            if (isRounded) {
+                val wallL = InteractiveTheme.canvasBorderWall("│", pal.accentSoftFg)
+                val wallRFg = InteractiveTheme.elevatedBorderFg(pal)
+                val wallR = InteractiveTheme.canvasBorderWall("│", wallRFg)
+                fun roundedRow(content: String): String {
+                    val inner = InteractiveTheme.fillSurface("  $content", (cardW - 2).coerceAtLeast(4), cardBg)
+                    return InteractiveTheme.wrapWithColumnMargins(wallL + inner + wallR, totalLeft, totalRight)
+                }
+                val topRule = InteractiveTheme.wrapWithColumnMargins(
+                    InteractiveTheme.roundedFeatheredBar(
+                        width = cardW,
+                        tl = "╭",
+                        tr = "╮",
+                        peakRgb = stageRgb,
+                        leftCornerFg = pal.accentSoftFg,
+                        rightCornerFg = wallRFg,
+                        peakRatio = 0.5,
+                        peakStrength = if (pal.isGrisPalette || pal.isNevaPalette) 0.72 else 0.55,
+                        baseRgb = pal.ruleSoftRgb,
                     ),
+                    totalLeft,
+                    totalRight,
                 )
-                if (!isWatercolor) add(botRule) else add(cardRow(""))
+                val botRule = InteractiveTheme.wrapWithColumnMargins(
+                    InteractiveTheme.roundedFeatheredBar(
+                        width = cardW,
+                        tl = "╰",
+                        tr = "╯",
+                        peakRgb = pal.ruleSoftRgb,
+                        leftCornerFg = pal.accentSoftFg,
+                        rightCornerFg = wallRFg,
+                        peakRatio = 0.5,
+                        peakStrength = 0.48,
+                        baseRgb = pal.ruleSoftRgb,
+                    ),
+                    totalLeft,
+                    totalRight,
+                )
+                listOf(blank, topRule, roundedRow(titleRow), roundedRow(modelRow), botRule)
+            } else {
+                fun cardRow(content: String): String {
+                    val inner = InteractiveTheme.fillSurface("  $content", cardW, cardBg)
+                    return InteractiveTheme.wrapWithColumnMargins(inner, totalLeft, totalRight)
+                }
+                val topRule = InteractiveTheme.wrapWithColumnMargins(
+                    InteractiveTheme.featheredRule(cardW, peakRgb = stageRgb, peakRatio = 0.5, peakStrength = if (pal.isGrisPalette) 0.68 else 0.52),
+                    totalLeft,
+                    totalRight,
+                )
+                val botRule = InteractiveTheme.wrapWithColumnMargins(
+                    InteractiveTheme.featheredRule(cardW, peakRgb = pal.ruleSoftRgb, peakRatio = 0.5, peakStrength = 0.45),
+                    totalLeft,
+                    totalRight,
+                )
+                buildList {
+                    add(blank)
+                    if (!isWatercolor) add(topRule) else add(cardRow(""))
+                    add(cardRow(titleRow))
+                    add(cardRow(modelRow))
+                    if (!isWatercolor) add(botRule) else add(cardRow(""))
+                }
             }
         }
 
@@ -505,21 +548,26 @@ public class UserMessageComponent(
         }
         val pal = InteractiveTheme.current
         val style = pal.style
+        val corner = pal.cornerStyle
         val surfaceBg = pal.bgSurface1
 
         val (leftM, cardW, rightM) = when (style) {
             PikTuiStyle.MONOLITH -> InteractiveTheme.contentColumnBounds(width)
             PikTuiStyle.CLASSIC_BOXED -> Triple(0, width.coerceAtLeast(8), 0)
             PikTuiStyle.HAIRLINE, PikTuiStyle.WATERCOLOR -> {
-                val m = minOf(3, ((width - 28) / 2).coerceAtLeast(0))
+                val maxM = if (corner != PikCornerStyle.SHARP) 2 else 3
+                val m = minOf(maxM, ((width - 28) / 2).coerceAtLeast(0))
                 Triple(m, (width - m * 2).coerceAtLeast(8), m)
             }
         }
-        val leadCols = when (style) {
-            PikTuiStyle.CLASSIC_BOXED -> 2 // "▎ "
-            PikTuiStyle.HAIRLINE -> 3 // "▏  "
-            PikTuiStyle.WATERCOLOR -> 2 // "  "
-            PikTuiStyle.MONOLITH -> 3 // "   "
+        val leadCols = when {
+            style == PikTuiStyle.CLASSIC_BOXED -> 2 // "▎ "
+            corner == PikCornerStyle.SOFT_ROUNDED -> 4 // "│  ... │"
+            corner == PikCornerStyle.OPEN_ARC -> 3 // "│  "
+            corner == PikCornerStyle.MATTE_PILL -> 4 // "  ▏ "
+            style == PikTuiStyle.HAIRLINE -> 3 // "▏  "
+            style == PikTuiStyle.WATERCOLOR -> 2 // "  "
+            else -> 3 // "   "
         }
         val innerW = (cardW - leadCols - 2).coerceAtLeast(8)
 
@@ -535,24 +583,100 @@ public class UserMessageComponent(
         }
 
         val attachmentBadge = if (imageCount > 0) " " + InteractiveTheme.muted(S.userImageBadge(imageCount)) else ""
+        val labelTag = "${InteractiveTheme.userLabel(S.userLabel)}$attachmentBadge"
 
         val out = ArrayList<String>(bodyLines.size + 4)
         out += InteractiveTheme.canvasBlank(width)
 
-        when (style) {
-            PikTuiStyle.CLASSIC_BOXED -> {
+        when {
+            style == PikTuiStyle.CLASSIC_BOXED -> {
                 val rail = InteractiveTheme.accent("▎")
-                out += InteractiveTheme.fillSurface(
-                    "$rail ${InteractiveTheme.userLabel(S.userLabel)}$attachmentBadge",
-                    cardW,
-                    surfaceBg,
-                )
+                out += InteractiveTheme.fillSurface("$rail $labelTag", cardW, surfaceBg)
                 for (line in bodyLines) {
                     out += InteractiveTheme.fillSurface("$rail $line", cardW, surfaceBg)
                 }
             }
-            PikTuiStyle.MONOLITH -> {
-                val leftPart = InteractiveTheme.accentSoft("── ") + InteractiveTheme.userLabel(S.userLabel) + attachmentBadge + " "
+            corner == PikCornerStyle.OPEN_ARC -> {
+                val topArc = InteractiveTheme.openArcTopRule(
+                    width = cardW,
+                    cornerFg = pal.accentFg,
+                    peakRgb = pal.ruleAccentRgb,
+                    leftTag = labelTag,
+                    peakStrength = 0.58,
+                )
+                out += InteractiveTheme.wrapWithColumnMargins(topArc, leftM, rightM)
+                val rail = InteractiveTheme.canvasBorderWall("│", pal.accentFg)
+                val bodyW = (cardW - 1).coerceAtLeast(4)
+                if (bodyLines.isEmpty()) {
+                    out += InteractiveTheme.wrapWithColumnMargins(rail + InteractiveTheme.fillSurface("", bodyW, surfaceBg), leftM, rightM)
+                } else {
+                    for (line in bodyLines) {
+                        val row = rail + InteractiveTheme.fillSurface("  $line", bodyW, surfaceBg)
+                        out += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
+                    }
+                }
+                val botArc = InteractiveTheme.openArcBottomRule(
+                    width = cardW,
+                    cornerFg = pal.accentSoftFg,
+                    peakRgb = pal.ruleSoftRgb,
+                    peakStrength = 0.30,
+                )
+                out += InteractiveTheme.wrapWithColumnMargins(botArc, leftM, rightM)
+            }
+            corner == PikCornerStyle.SOFT_ROUNDED -> {
+                val topBar = InteractiveTheme.roundedFeatheredBar(
+                    width = cardW,
+                    tl = "╭",
+                    tr = "╮",
+                    peakRgb = pal.ruleAccentRgb,
+                    leftCornerFg = pal.accentFg,
+                    rightCornerFg = pal.borderDimFg,
+                    leftTag = labelTag,
+                    peakRatio = 0.08,
+                    peakStrength = 0.72,
+                )
+                out += InteractiveTheme.wrapWithColumnMargins(topBar, leftM, rightM)
+                val lWall = InteractiveTheme.canvasBorderWall("│", pal.accentFg)
+                val rWall = InteractiveTheme.canvasBorderWall("│", pal.borderDimFg)
+                val bodyW = (cardW - 2).coerceAtLeast(4)
+                if (bodyLines.isEmpty()) {
+                    out += InteractiveTheme.wrapWithColumnMargins(lWall + InteractiveTheme.fillSurface("", bodyW, surfaceBg) + rWall, leftM, rightM)
+                } else {
+                    for (line in bodyLines) {
+                        val row = lWall + InteractiveTheme.fillSurface("  $line", bodyW, surfaceBg) + rWall
+                        out += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
+                    }
+                }
+                val botBar = InteractiveTheme.roundedFeatheredBar(
+                    width = cardW,
+                    tl = "╰",
+                    tr = "╯",
+                    peakRgb = pal.ruleSoftRgb,
+                    leftCornerFg = pal.accentSoftFg,
+                    rightCornerFg = pal.borderDimFg,
+                    peakRatio = 0.12,
+                    peakStrength = 0.35,
+                )
+                out += InteractiveTheme.wrapWithColumnMargins(botBar, leftM, rightM)
+            }
+            corner == PikCornerStyle.MATTE_PILL -> {
+                out += InteractiveTheme.wrapWithColumnMargins(InteractiveTheme.mattePillTop(cardW, surfaceBg), leftM, rightM)
+                if (bodyLines.isEmpty()) {
+                    out += InteractiveTheme.wrapWithColumnMargins(
+                        InteractiveTheme.fillSurface("  ${InteractiveTheme.accent("▏")} $labelTag", cardW, surfaceBg),
+                        leftM,
+                        rightM,
+                    )
+                } else {
+                    for ((idx, line) in bodyLines.withIndex()) {
+                        val rowText = if (idx == 0) "  ${InteractiveTheme.accent("▏")} $labelTag  $line" else "    $line"
+                        out += InteractiveTheme.wrapWithColumnMargins(InteractiveTheme.fillSurface(rowText, cardW, surfaceBg), leftM, rightM)
+                    }
+                }
+                out += InteractiveTheme.wrapWithColumnMargins(InteractiveTheme.mattePillBottom(cardW, surfaceBg), leftM, rightM)
+            }
+            style == PikTuiStyle.MONOLITH -> {
+                val leftPart = InteractiveTheme.accentSoft("── ") + labelTag + " "
                 val remW = (cardW - visibleWidth(leftPart)).coerceAtLeast(2)
                 val topRule = leftPart + InteractiveTheme.featheredRule(
                     width = remW,
@@ -576,26 +700,18 @@ public class UserMessageComponent(
                 )
                 out += InteractiveTheme.wrapWithColumnMargins(botRule, leftM, rightM)
             }
-            PikTuiStyle.WATERCOLOR -> {
-                val headerRow = InteractiveTheme.fillSurface(
-                    "  ${InteractiveTheme.userLabel(S.userLabel)}$attachmentBadge",
-                    cardW,
-                    surfaceBg,
-                )
+            style == PikTuiStyle.WATERCOLOR -> {
+                val headerRow = InteractiveTheme.fillSurface("  $labelTag", cardW, surfaceBg)
                 out += InteractiveTheme.wrapWithColumnMargins(headerRow, leftM, rightM)
                 for (line in bodyLines) {
                     val row = InteractiveTheme.fillSurface("  $line", cardW, surfaceBg)
                     out += InteractiveTheme.wrapWithColumnMargins(row, leftM, rightM)
                 }
             }
-            PikTuiStyle.HAIRLINE -> {
+            else -> {
                 val headEdge = InteractiveTheme.accent("▏")
                 val bodyEdge = InteractiveTheme.accentSoft("▏")
-                val headerRow = InteractiveTheme.fillSurface(
-                    "$headEdge  ${InteractiveTheme.userLabel(S.userLabel)}$attachmentBadge",
-                    cardW,
-                    surfaceBg,
-                )
+                val headerRow = InteractiveTheme.fillSurface("$headEdge  $labelTag", cardW, surfaceBg)
                 out += InteractiveTheme.wrapWithColumnMargins(headerRow, leftM, rightM)
                 for (line in bodyLines) {
                     val row = InteractiveTheme.fillSurface("$bodyEdge  $line", cardW, surfaceBg)
@@ -958,14 +1074,24 @@ public class AssistantMessageComponent(
             } else {
                 val built = ArrayList<String>(if (showThinking) thinkingPreviewLines.size + 5 else 1)
                 val isClassicBoxed = pal.style == PikTuiStyle.CLASSIC_BOXED
+                val isRoundedArc = !isClassicBoxed &&
+                    (pal.cornerStyle == PikCornerStyle.OPEN_ARC || pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED)
                 val isHairline = pal.style == PikTuiStyle.HAIRLINE
+                val leadPad = " ".repeat((bodyIndent - 2).coerceAtLeast(0))
                 val indentStr = when {
                     isClassicBoxed -> "  " + InteractiveTheme.borderSubtle("┆ ")
-                    isHairline -> " ".repeat((bodyIndent - 2).coerceAtLeast(0)) + InteractiveTheme.borderSubtle("▏ ")
+                    isRoundedArc -> leadPad + InteractiveTheme.borderSubtle("│  ")
+                    isHairline -> leadPad + InteractiveTheme.borderSubtle("▏ ")
                     else -> " ".repeat(bodyIndent)
                 }
                 if (showThinking) {
-                    if (!isClassicBoxed) {
+                    if (isRoundedArc) {
+                        built += InteractiveTheme.wrapWithColumnMargins(
+                            InteractiveTheme.fillCanvas(leadPad + InteractiveTheme.borderSubtle("╭─ ") + InteractiveTheme.muted(S.thinkingFoldedLabel), colW),
+                            leftM,
+                            rightM,
+                        )
+                    } else if (!isClassicBoxed) {
                         val eyebrowIndent = if (isHairline) indentStr else " ".repeat(bodyIndent)
                         built += InteractiveTheme.wrapWithColumnMargins(
                             InteractiveTheme.fillCanvas(eyebrowIndent + InteractiveTheme.muted(S.thinkingFoldedLabel), colW),
@@ -973,7 +1099,7 @@ public class AssistantMessageComponent(
                             rightM,
                         )
                     }
-                    val innerW = (colW - bodyIndent - 2).coerceAtLeast(8)
+                    val innerW = (colW - bodyIndent - if (isRoundedArc) 3 else 2).coerceAtLeast(8)
                     for (i in thinkingPreviewLines.indices) {
                         val line = thinkingPreviewLines[i].toString()
                         if (line.length <= innerW && isSimplePrintableAscii(line)) {
@@ -1005,11 +1131,19 @@ public class AssistantMessageComponent(
                             rightM,
                         )
                     }
+                    if (isRoundedArc) {
+                        built += InteractiveTheme.wrapWithColumnMargins(
+                            InteractiveTheme.fillCanvas(leadPad + InteractiveTheme.borderSubtle("╰─"), colW),
+                            leftM,
+                            rightM,
+                        )
+                    }
                 } else {
-                    val collapsedW = (colW - bodyIndent - 2).coerceAtLeast(8)
+                    val collapsedW = (colW - bodyIndent - 3).coerceAtLeast(8)
+                    val collapsedLead = if (isRoundedArc) leadPad + InteractiveTheme.borderSubtle("╭─ ") else indentStr
                     built += InteractiveTheme.wrapWithColumnMargins(
                         InteractiveTheme.fillCanvas(
-                            indentStr + InteractiveTheme.muted(
+                            collapsedLead + InteractiveTheme.muted(
                                 truncateToWidth("${S.thinkingHeading}… ${S.thinkingFoldedWords(thinkingCharCount)}", collapsedW),
                             ),
                             colW,
@@ -1379,7 +1513,25 @@ public class ToolExecutionComponent(
                 val checkDiffBg = isDiff && (addBg.isNotEmpty() || remBg.isNotEmpty())
                 val prefCanvas = InteractiveTheme.canvasSpaces(leftM + bodyIndent)
                 val suffCanvas = InteractiveTheme.canvasSpaces(rightM + rightPad)
-                val linesOut = ArrayList<String>(16)
+                val useRoundedDiff = isDiff && checkDiffBg && pal.style != PikTuiStyle.CLASSIC_BOXED &&
+                    pal.cornerStyle != PikCornerStyle.SHARP && bodyW >= 8
+                val linesOut = ArrayList<String>(18)
+                var firstDiffRowBg = ""
+                var lastDiffRowBg = ""
+                if (useRoundedDiff) {
+                    val softWallFg = InteractiveTheme.elevatedBorderFg(pal)
+                    when (pal.cornerStyle) {
+                        PikCornerStyle.OPEN_ARC -> linesOut += prefCanvas + InteractiveTheme.openArcTopRule(bodyW, pal.borderDimFg, pal.ruleSoftRgb, peakStrength = 0.28) + suffCanvas
+                        PikCornerStyle.SOFT_ROUNDED -> linesOut += prefCanvas + InteractiveTheme.roundedFeatheredBar(bodyW, "╭", "╮", pal.ruleSoftRgb, leftCornerFg = softWallFg, rightCornerFg = softWallFg, peakRatio = 0.5, peakStrength = 0.42, baseRgb = pal.ruleSoftRgb) + suffCanvas
+                        else -> Unit
+                    }
+                }
+                val diffTopSlotIdx = if (useRoundedDiff && pal.cornerStyle == PikCornerStyle.MATTE_PILL) {
+                    linesOut += ""
+                    linesOut.lastIndex
+                } else {
+                    -1
+                }
                 for (rawLine in body.lineSequence()) {
                     val diffClass = if (isDiff) classifyDiffPrefix(rawLine) else '\u0000'
                     val isHunk = isDiff && diffClass == '@'
@@ -1390,25 +1542,86 @@ public class ToolExecutionComponent(
                         else -> ""
                     }
                     if (rowBg.isNotEmpty()) {
-                        val edgePrefix = when {
-                            isMonolith && (diffClass == '+' || diffClass == '-') -> {
-                                val edge = if (diffClass == '+') InteractiveTheme.diffAdd("▏") else InteractiveTheme.diffRemove("▏")
-                                "$edge "
+                        if (firstDiffRowBg.isEmpty()) firstDiffRowBg = rowBg
+                        lastDiffRowBg = rowBg
+                        if (useRoundedDiff && pal.cornerStyle == PikCornerStyle.OPEN_ARC) {
+                            val edgeFg = when (diffClass) {
+                                '+' -> pal.diffAddFg
+                                '-' -> pal.diffRemoveFg
+                                else -> pal.borderDimFg
                             }
-                            isMonolith && isHunk -> "  "
-                            else -> " "
+                            val rail = InteractiveTheme.canvasBorderWall("│", edgeFg)
+                            val innerBodyW = (bodyW - 1).coerceAtLeast(1)
+                            val wrapped = wrapTextWithAnsi(rawLine, (innerBodyW - 1).coerceAtLeast(1))
+                            for (wl in wrapped) {
+                                val closed = if ('\u001B' in wl && !wl.endsWith(AnsiColors.RESET)) wl + AnsiColors.RESET else wl
+                                linesOut += prefCanvas + rail + InteractiveTheme.fillSurface(" $closed", innerBodyW, rowBg) + suffCanvas
+                            }
+                        } else if (useRoundedDiff && pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED) {
+                            val softWallFg = InteractiveTheme.elevatedBorderFg(pal)
+                            val edgeFg = when (diffClass) {
+                                '+' -> pal.diffAddFg
+                                '-' -> pal.diffRemoveFg
+                                else -> softWallFg
+                            }
+                            val lRail = InteractiveTheme.canvasBorderWall("│", edgeFg)
+                            val rRail = InteractiveTheme.canvasBorderWall("│", softWallFg)
+                            val innerBodyW = (bodyW - 2).coerceAtLeast(1)
+                            val wrapped = wrapTextWithAnsi(rawLine, (innerBodyW - 1).coerceAtLeast(1))
+                            for (wl in wrapped) {
+                                val closed = if ('\u001B' in wl && !wl.endsWith(AnsiColors.RESET)) wl + AnsiColors.RESET else wl
+                                linesOut += prefCanvas + lRail + InteractiveTheme.fillSurface(" $closed", innerBodyW, rowBg) + rRail + suffCanvas
+                            }
+                        } else {
+                            val edgePrefix = when {
+                                isMonolith && (diffClass == '+' || diffClass == '-') -> {
+                                    val edge = if (diffClass == '+') InteractiveTheme.diffAdd("▏") else InteractiveTheme.diffRemove("▏")
+                                    "$edge "
+                                }
+                                isMonolith && isHunk -> "  "
+                                else -> " "
+                            }
+                            val edgeW = if (isMonolith && (diffClass == '+' || diffClass == '-' || isHunk)) 2 else 1
+                            val wrapped = wrapTextWithAnsi(rawLine, (bodyW - edgeW).coerceAtLeast(1))
+                            for (wl in wrapped) {
+                                // Close any mid-wrap inline highlight bg before fillSurface pads trailing spaces with rowBg
+                                val closed = if ('\u001B' in wl && !wl.endsWith(AnsiColors.RESET)) wl + AnsiColors.RESET else wl
+                                linesOut += prefCanvas + InteractiveTheme.fillSurface("$edgePrefix$closed", bodyW, rowBg) + suffCanvas
+                            }
                         }
-                        val edgeW = if (isMonolith && (diffClass == '+' || diffClass == '-' || isHunk)) 2 else 1
-                        val wrapped = wrapTextWithAnsi(rawLine, (bodyW - edgeW).coerceAtLeast(1))
+                    } else if (useRoundedDiff && pal.cornerStyle == PikCornerStyle.OPEN_ARC) {
+                        val rail = InteractiveTheme.canvasBorderWall("│", pal.borderDimFg)
+                        val innerBodyW = (bodyW - 1).coerceAtLeast(1)
+                        val wrapped = wrapTextWithAnsi(rawLine, (innerBodyW - 1).coerceAtLeast(1))
                         for (wl in wrapped) {
-                            // Close any mid-wrap inline highlight bg before fillSurface pads trailing spaces with rowBg
-                            val closed = if ('\u001B' in wl && !wl.endsWith(AnsiColors.RESET)) wl + AnsiColors.RESET else wl
-                            linesOut += prefCanvas + InteractiveTheme.fillSurface("$edgePrefix$closed", bodyW, rowBg) + suffCanvas
+                            linesOut += prefCanvas + rail + InteractiveTheme.fillCanvas(" $wl", innerBodyW) + suffCanvas
+                        }
+                    } else if (useRoundedDiff && pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED) {
+                        val rail = InteractiveTheme.canvasBorderWall("│", InteractiveTheme.elevatedBorderFg(pal))
+                        val innerBodyW = (bodyW - 2).coerceAtLeast(1)
+                        val wrapped = wrapTextWithAnsi(rawLine, (innerBodyW - 1).coerceAtLeast(1))
+                        for (wl in wrapped) {
+                            linesOut += prefCanvas + rail + InteractiveTheme.fillCanvas(" $wl", innerBodyW) + rail + suffCanvas
                         }
                     } else {
                         val wrapped = wrapTextWithAnsi(rawLine, bodyW)
                         for (wl in wrapped) {
                             linesOut += prefCanvas + InteractiveTheme.fillCanvas(wl, bodyW) + suffCanvas
+                        }
+                    }
+                }
+                if (useRoundedDiff) {
+                    val softWallFg = InteractiveTheme.elevatedBorderFg(pal)
+                    when (pal.cornerStyle) {
+                        PikCornerStyle.OPEN_ARC -> linesOut += prefCanvas + InteractiveTheme.openArcBottomRule(bodyW, pal.borderDimFg, pal.ruleSoftRgb, peakStrength = 0.28) + suffCanvas
+                        PikCornerStyle.SOFT_ROUNDED -> linesOut += prefCanvas + InteractiveTheme.roundedFeatheredBar(bodyW, "╰", "╯", pal.ruleSoftRgb, leftCornerFg = softWallFg, rightCornerFg = softWallFg, peakRatio = 0.5, peakStrength = 0.42, baseRgb = pal.ruleSoftRgb) + suffCanvas
+                        PikCornerStyle.MATTE_PILL -> {
+                            val topBg = firstDiffRowBg.ifEmpty { hunkBg }
+                            val botBg = lastDiffRowBg.ifEmpty { hunkBg }
+                            if (diffTopSlotIdx >= 0) {
+                                linesOut[diffTopSlotIdx] = prefCanvas + InteractiveTheme.mattePillTop(bodyW, topBg) + suffCanvas
+                            }
+                            linesOut += prefCanvas + InteractiveTheme.mattePillBottom(bodyW, botBg) + suffCanvas
                         }
                     }
                 }
@@ -1607,30 +1820,15 @@ public class BashExecutionComponent(
         val isMonolith = pal.style == PikTuiStyle.MONOLITH
         val indent = if (isMonolith) 4 else 5
         val rightPad = if (isMonolith) 2 else 3
-        val rail = when {
-            excludedFromContext -> InteractiveTheme.muted("▏")
-            res == null -> InteractiveTheme.bashBorder("▏")
-            res.cancelled -> InteractiveTheme.warning("▏")
-            res.exitCode == 0 && !res.timedOut -> InteractiveTheme.success("▏")
-            else -> InteractiveTheme.error("▏")
+        val isRoundedArc = pal.style != PikTuiStyle.CLASSIC_BOXED &&
+            (pal.cornerStyle == PikCornerStyle.OPEN_ARC || pal.cornerStyle == PikCornerStyle.SOFT_ROUNDED)
+        val railStyle: (String) -> String = when {
+            excludedFromContext -> InteractiveTheme::muted
+            res == null -> InteractiveTheme::bashBorder
+            res.cancelled -> InteractiveTheme::warning
+            res.exitCode == 0 && !res.timedOut -> InteractiveTheme::success
+            else -> InteractiveTheme::error
         }
-        val prefix = if (excludedFromContext) "!! " else "$ "
-        val status = when {
-            res == null -> {
-                val timePart = elapsedLabel?.let { " $it" }.orEmpty()
-                InteractiveTheme.warning("$spinnerGlyph (${S.bashRunning}$timePart · ${S.escAbortHint})")
-            }
-            res.cancelled -> InteractiveTheme.warning(S.bashCancelled)
-            res.timedOut -> InteractiveTheme.error("(timed out)")
-            else -> InteractiveTheme.muted("(${S.bashExitCode(res.exitCode ?: -1)})")
-        }
-        val headLeft = " ".repeat(indent) + "$rail " + AnsiColors.bold(InteractiveTheme.primary(prefix + command))
-        val headerRow = InteractiveTheme.wrapWithColumnMargins(
-            InteractiveTheme.fillCanvas(spreadLeftRight(headLeft, status + " ".repeat(rightPad), colW), colW),
-            leftM,
-            rightM,
-        )
-
         val bodyLines = if (!bodyDirty && cachedBodyWidth == width && cachedBodyThemeVersion == themeVer) {
             cachedBodyLines
         } else {
@@ -1640,17 +1838,26 @@ public class BashExecutionComponent(
                 formatLiveRingPreview(maxTailLines = 14)
             }
             val built = if (shown.isNotBlank()) {
-                val bodyPrefix = " ".repeat(indent) + "$rail   "
                 val bodyW = (colW - indent - 4 - rightPad).coerceAtLeast(10)
-                val acc = ArrayList<String>(16)
+                val wrappedAll = ArrayList<String>(16)
                 for (line in shown.lineSequence()) {
                     for (wl in wrapTextWithAnsi(InteractiveTheme.secondary(line), bodyW)) {
-                        acc += InteractiveTheme.wrapWithColumnMargins(
-                            InteractiveTheme.fillCanvas(bodyPrefix + wl, colW),
-                            leftM,
-                            rightM,
-                        )
+                        wrappedAll += wl
                     }
+                }
+                val acc = ArrayList<String>(wrappedAll.size)
+                val indentSpaces = " ".repeat(indent)
+                for (idx in wrappedAll.indices) {
+                    val glyph = when {
+                        !isRoundedArc -> "▏"
+                        idx == wrappedAll.lastIndex -> "╰"
+                        else -> "│"
+                    }
+                    acc += InteractiveTheme.wrapWithColumnMargins(
+                        InteractiveTheme.fillCanvas(indentSpaces + railStyle(glyph) + "   " + wrappedAll[idx], colW),
+                        leftM,
+                        rightM,
+                    )
                 }
                 acc
             } else {
@@ -1662,6 +1869,28 @@ public class BashExecutionComponent(
             bodyDirty = false
             built
         }
+
+        val headGlyph = when {
+            !isRoundedArc -> "▏"
+            bodyLines.isNotEmpty() -> "╭"
+            else -> "╰"
+        }
+        val prefix = if (excludedFromContext) "!! " else "$ "
+        val status = when {
+            res == null -> {
+                val timePart = elapsedLabel?.let { " $it" }.orEmpty()
+                InteractiveTheme.warning("$spinnerGlyph (${S.bashRunning}$timePart · ${S.escAbortHint})")
+            }
+            res.cancelled -> InteractiveTheme.warning(S.bashCancelled)
+            res.timedOut -> InteractiveTheme.error("(timed out)")
+            else -> InteractiveTheme.muted("(${S.bashExitCode(res.exitCode ?: -1)})")
+        }
+        val headLeft = " ".repeat(indent) + "${railStyle(headGlyph)} " + AnsiColors.bold(InteractiveTheme.primary(prefix + command))
+        val headerRow = InteractiveTheme.wrapWithColumnMargins(
+            InteractiveTheme.fillCanvas(spreadLeftRight(headLeft, status + " ".repeat(rightPad), colW), colW),
+            leftM,
+            rightM,
+        )
 
         val out: List<String> = BlankHeaderPlusBodyLines(InteractiveTheme.canvasBlank(width), headerRow, bodyLines)
         cachedWidth = width
@@ -1945,9 +2174,19 @@ public class InspectorPanelComponent(
 
         val pal = InteractiveTheme.current
         val isWatercolor = pal.style == PikTuiStyle.WATERCOLOR
-        val hasRail = !isWatercolor
-        val panelW = if (hasRail) (width - 1).coerceAtLeast(10) else width.coerceAtLeast(10)
-        val innerW = (panelW - 4).coerceAtLeast(8)
+        val corner = pal.cornerStyle
+        val isRoundedInsp = pal.style != PikTuiStyle.CLASSIC_BOXED && corner != PikCornerStyle.SHARP
+        val hasRail = !isWatercolor || isRoundedInsp
+        val panelW = when {
+            isRoundedInsp && (corner == PikCornerStyle.SOFT_ROUNDED || corner == PikCornerStyle.MATTE_PILL) -> (width - 2).coerceAtLeast(10)
+            hasRail -> (width - 1).coerceAtLeast(10)
+            else -> width.coerceAtLeast(10)
+        }
+        val innerW = when {
+            isRoundedInsp && corner == PikCornerStyle.SOFT_ROUNDED -> (panelW - 6).coerceAtLeast(8)
+            isRoundedInsp && corner == PikCornerStyle.OPEN_ARC -> (panelW - 5).coerceAtLeast(8)
+            else -> (panelW - 4).coerceAtLeast(8)
+        }
         val compact = height <= 22
         val rows = ArrayList<String>(height)
 
@@ -2138,37 +2377,113 @@ public class InspectorPanelComponent(
 
         val bgInsp = pal.bgInspector
         val canvasSpacer = InteractiveTheme.canvasSpaces(1)
-        val titleRow = "  " + AnsiColors.bold(InteractiveTheme.primary(S.inspectorTitle))
-        val dividerW = (panelW - 4).coerceAtLeast(4)
-        val dividerInner = InteractiveTheme.featheredRule(
-            width = dividerW,
-            peakRgb = pal.ruleSoftRgb,
-            edgeRgb = pal.ruleEdgeRgb,
-            midRgb = pal.ruleMidRgb,
-            peakRatio = 0.15,
-            bgCode = bgInsp,
-            peakStrength = 0.45,
-        )
-        val dividerRow = InteractiveTheme.fillSurface("  $dividerInner  ", panelW, bgInsp)
-
+        val titleStyled = AnsiColors.bold(InteractiveTheme.primary(S.inspectorTitle))
         val out = ArrayList<String>(height.coerceAtLeast(2))
-        out += (if (hasRail) canvasSpacer else "") + InteractiveTheme.fillSurface(titleRow, panelW, bgInsp)
-        if (height >= 2) {
-            out += (if (hasRail) canvasSpacer else "") + dividerRow
-        }
-        val bodyRows = (height - 2).coerceAtLeast(0)
-        for (r in 0 until bodyRows) {
-            val content = if (r < rows.size) "  " + truncateToWidth(rows[r], innerW) else ""
-            val railCell = if (!hasRail) {
-                ""
-            } else {
-                val vStr = when {
-                    r == 0 || r >= bodyRows - 2 -> if (pal.useFeatheredRules) AnsiColors.fgRgb(pal.ruleEdgeRgb.r, pal.ruleEdgeRgb.g, pal.ruleEdgeRgb.b) + "│\u001B[39m" else InteractiveTheme.borderSubtle("│")
-                    else -> InteractiveTheme.borderSubtle("│")
+
+        when {
+            isRoundedInsp && corner == PikCornerStyle.OPEN_ARC && height >= 4 -> {
+                val addOuterPad = height >= 8
+                if (addOuterPad) out += InteractiveTheme.canvasBlank(width)
+                out += canvasSpacer + InteractiveTheme.openArcTopRule(
+                    width = panelW,
+                    cornerFg = pal.borderDimFg,
+                    peakRgb = pal.ruleSoftRgb,
+                    leftTag = titleStyled,
+                    peakStrength = 0.45,
+                )
+                val bodyRows = (height - if (addOuterPad) 4 else 2).coerceAtLeast(0)
+                val wall = InteractiveTheme.canvasBorderWall("│", pal.borderDimFg)
+                val fillW = (panelW - 1).coerceAtLeast(4)
+                for (r in 0 until bodyRows) {
+                    val content = if (r < rows.size) "  " + truncateToWidth(rows[r], innerW) else ""
+                    out += canvasSpacer + wall + InteractiveTheme.fillSurface(content, fillW, bgInsp)
                 }
-                if (pal.bgCanvas.isEmpty()) vStr else InteractiveTheme.applyBg(vStr, pal.bgCanvas)
+                out += canvasSpacer + InteractiveTheme.openArcBottomRule(
+                    width = panelW,
+                    cornerFg = pal.borderDimFg,
+                    peakRgb = pal.ruleSoftRgb,
+                    peakStrength = 0.32,
+                )
+                if (addOuterPad) out += InteractiveTheme.canvasBlank(width)
             }
-            out += railCell + InteractiveTheme.fillSurface(content, panelW, bgInsp)
+            isRoundedInsp && corner == PikCornerStyle.SOFT_ROUNDED && height >= 4 -> {
+                val addOuterPad = height >= 8
+                if (addOuterPad) out += InteractiveTheme.canvasBlank(width)
+                out += canvasSpacer + InteractiveTheme.roundedFeatheredBar(
+                    width = panelW,
+                    tl = "╭",
+                    tr = "╮",
+                    peakRgb = pal.ruleSoftRgb,
+                    leftTag = titleStyled,
+                    peakRatio = 0.18,
+                    peakStrength = 0.50,
+                ) + canvasSpacer
+                val bodyRows = (height - if (addOuterPad) 4 else 2).coerceAtLeast(0)
+                val wall = InteractiveTheme.canvasBorderWall("│", pal.borderDimFg)
+                val fillW = (panelW - 2).coerceAtLeast(4)
+                for (r in 0 until bodyRows) {
+                    val content = if (r < rows.size) "  " + truncateToWidth(rows[r], innerW) else ""
+                    out += canvasSpacer + wall + InteractiveTheme.fillSurface(content, fillW, bgInsp) + wall + canvasSpacer
+                }
+                out += canvasSpacer + InteractiveTheme.roundedFeatheredBar(
+                    width = panelW,
+                    tl = "╰",
+                    tr = "╯",
+                    peakRgb = pal.ruleSoftRgb,
+                    peakRatio = 0.5,
+                    peakStrength = 0.35,
+                ) + canvasSpacer
+                if (addOuterPad) out += InteractiveTheme.canvasBlank(width)
+            }
+            isRoundedInsp && corner == PikCornerStyle.MATTE_PILL && height >= 6 -> {
+                val addOuterPad = height >= 8
+                if (addOuterPad) out += InteractiveTheme.canvasBlank(width)
+                out += canvasSpacer + InteractiveTheme.mattePillTop(panelW, bgInsp) + canvasSpacer
+                out += canvasSpacer + InteractiveTheme.fillSurface("  $titleStyled", panelW, bgInsp) + canvasSpacer
+                val divW = (panelW - 4).coerceAtLeast(4)
+                val div = InteractiveTheme.featheredRule(divW, pal.ruleSoftRgb, pal.ruleEdgeRgb, pal.ruleMidRgb, peakRatio = 0.15, bgCode = bgInsp, peakStrength = 0.45)
+                out += canvasSpacer + InteractiveTheme.fillSurface("  $div  ", panelW, bgInsp) + canvasSpacer
+                val bodyRows = (height - if (addOuterPad) 6 else 4).coerceAtLeast(0)
+                for (r in 0 until bodyRows) {
+                    val content = if (r < rows.size) "  " + truncateToWidth(rows[r], innerW) else ""
+                    out += canvasSpacer + InteractiveTheme.fillSurface(content, panelW, bgInsp) + canvasSpacer
+                }
+                out += canvasSpacer + InteractiveTheme.mattePillBottom(panelW, bgInsp) + canvasSpacer
+                if (addOuterPad) out += InteractiveTheme.canvasBlank(width)
+            }
+            else -> {
+                val titleRow = "  $titleStyled"
+                val dividerW = (panelW - 4).coerceAtLeast(4)
+                val dividerInner = InteractiveTheme.featheredRule(
+                    width = dividerW,
+                    peakRgb = pal.ruleSoftRgb,
+                    edgeRgb = pal.ruleEdgeRgb,
+                    midRgb = pal.ruleMidRgb,
+                    peakRatio = 0.15,
+                    bgCode = bgInsp,
+                    peakStrength = 0.45,
+                )
+                val dividerRow = InteractiveTheme.fillSurface("  $dividerInner  ", panelW, bgInsp)
+
+                out += (if (hasRail) canvasSpacer else "") + InteractiveTheme.fillSurface(titleRow, panelW, bgInsp)
+                if (height >= 2) {
+                    out += (if (hasRail) canvasSpacer else "") + dividerRow
+                }
+                val bodyRows = (height - 2).coerceAtLeast(0)
+                for (r in 0 until bodyRows) {
+                    val content = if (r < rows.size) "  " + truncateToWidth(rows[r], innerW) else ""
+                    val railCell = if (!hasRail) {
+                        ""
+                    } else {
+                        val vStr = when {
+                            r == 0 || r >= bodyRows - 2 -> if (pal.useFeatheredRules) AnsiColors.fgRgb(pal.ruleEdgeRgb.r, pal.ruleEdgeRgb.g, pal.ruleEdgeRgb.b) + "│\u001B[39m" else InteractiveTheme.borderSubtle("│")
+                            else -> InteractiveTheme.borderSubtle("│")
+                        }
+                        if (pal.bgCanvas.isEmpty()) vStr else InteractiveTheme.applyBg(vStr, pal.bgCanvas)
+                    }
+                    out += railCell + InteractiveTheme.fillSurface(content, panelW, bgInsp)
+                }
+            }
         }
 
         cachedSessionRef = activeSession
