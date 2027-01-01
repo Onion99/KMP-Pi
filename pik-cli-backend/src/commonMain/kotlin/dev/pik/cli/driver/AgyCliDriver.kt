@@ -65,7 +65,7 @@ public class AgyCliDriver(
     platformSupported: () -> Boolean = ::isCliProcessSupported,
     private val tempFileCreator: (String, String, ByteArray) -> String = ::createPrivateTempFile,
     private val tempFileDeleter: (String) -> Unit = ::deleteTempFileQuietly,
-    clientVersion: String = "0.1.0",
+    clientVersion: String = "1.0.0",
     backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : AcpCliDriver(
     providerId = KnownProvider.AGY_CLI,

@@ -40,7 +40,7 @@ abstract class GeneratePikVersionTask : DefaultTask() {
 
 val pikVersionProvider = providers.gradleProperty("pikVersion")
     .orElse(providers.gradleProperty("pik.version"))
-    .orElse("0.1.0")
+    .orElse("1.0.0")
     .map { raw ->
         val trimmed = raw.trim()
         if (trimmed.length >= 2 && trimmed[0] == 'v' && trimmed[1].isDigit()) {
