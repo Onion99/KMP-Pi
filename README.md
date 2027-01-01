@@ -1,77 +1,78 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pik-hero-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/pik-hero-light.svg" />
-    <img alt="Pik — AI发展太快了，咱们好好睡觉吧。" src="docs/assets/pik-hero-light.svg" width="100%" />
-  </picture>
+  <a href="README.zh.md">简体中文</a> · <strong>English</strong>
+</p>
+
+<p align="center">
+  <img alt="Pik. AI moves fast. Go get some sleep." src="docs/assets/pik-promo-en.gif" width="100%" />
 </p>
 
 <div align="center">
 
-参考 [Pi](https://pi.dev) 实现的 Kotlin Multiplatform 编码 Agent。<br />
-把目标交给AI自主循环，然后打游戏、看剧或睡大觉。
+A Kotlin Multiplatform coding agent inspired by [Pi](https://pi.dev).<br />
+Hand your goal to an autonomous AI loop, then play games, watch shows, or sleep.
 
 <p>
+  <a href="https://github.com/Onion99/pik/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/Onion99/pik?style=flat-square&color=E86A58" /></a>
   <img alt="Kotlin Multiplatform" src="https://img.shields.io/badge/Kotlin-Multiplatform-7F52FF?style=flat-square&logo=kotlin&logoColor=white" />
   <img alt="JDK 17+" src="https://img.shields.io/badge/JDK-17%2B-4B5563?style=flat-square" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
 </p>
 
-[启动开玩](#启动开玩) &nbsp;·&nbsp; [CLI 模式支持](#cli-模式支持) &nbsp;·&nbsp; [Loop 模式与 AST 编写](#loop-模式与-ast-编写)
+[Quick start](#quick-start) &nbsp;·&nbsp; [Subscription CLI support](#subscription-cli-support) &nbsp;·&nbsp; [Loop mode and AST authoring](#loop-mode-and-ast-authoring)
 
 </div>
 
 <br />
 
-## 启动开玩
+## Quick start
 
-安装后,在任意终端运行 `pik` 即可。
-
-```powershell
-# Windows
-powershell -ExecutionPolicy Bypass -File .\scripts\install-pik.ps1
-pik
-```
+Install the latest release from [GitHub Releases](https://github.com/Onion99/pik/releases):
 
 ```bash
-# macOS / Linux
-./gradlew installPik
-pik
+curl -fsSL https://raw.githubusercontent.com/Onion99/pik/pik/scripts/install-release.sh | sh
 ```
 
-进入 TUI 后直接玩就行：配置CLI或模型，`/loop` 打开可视化编排，扔个目标就可以挂机了。
+On Windows:
 
+```powershell
+powershell -c "irm https://raw.githubusercontent.com/Onion99/pik/pik/scripts/install-release.ps1 | iex"
+```
+
+Or download an archive directly from [Releases](https://github.com/Onion99/pik/releases).
+
+
+Configure a CLI backend or model, run `/loop` to open Loop Studio, enter a goal, and let Pik run.
 
 <br />
 
 ---
 
-<p align="center"><strong>一边娱乐，一边燃烧，杜绝浪费。</strong></p>
+<p align="center"><strong>Have fun, burn tokens, and waste nothing.</strong></p>
 
 ---
 
 <br />
 
-## CLI 模式支持
+## Subscription CLI support
 
-直接接管本机已登录的订阅制 CLI
+Pik takes over subscription-based CLIs already signed in on your machine, including Codex CLI, Claude CLI, Antigravity CLI, and custom ACP backends. You do not need to configure extra API keys.
 
-## Loop 模式与 AST 编写
+## Loop mode and AST authoring
 
-Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST（`LoopNode`），支持 Git worktree 隔离与节点上下文协作，由 5 种节点构成：
+Loop mode organizes multi-role, multi-session collaboration into a composable AST (`LoopNode`) with Git worktree isolation and shared node context. Each plan uses five node types:
 
-| 节点 | 作用 |
+| Node | Purpose |
 | --- | --- |
-| `step` | 执行单个角色步骤，可独立指定模型 |
-| `sequence` | 顺序执行节点 |
-| `repeat` | 条件停止和循环执行 |
-| `parallel` | 并发执行 |
-| `branch` | 动态分支 |
+| `step` | Runs a single role step with an optional model override. |
+| `sequence` | Runs child nodes in order. |
+| `repeat` | Repeats its body until a stop condition is met. |
+| `parallel` | Runs multiple tracks concurrently. |
+| `branch` | Routes execution dynamically based on a verdict or blackboard value. |
 
-在 `pik` 中输入 `/loop` 可在 Loop Studio 里可视化拼装 AST，也可让 AI 生成完整角色与 AST 蓝图，或者可以手写JSON。
+Run `/loop` inside `pik` to assemble the AST visually in Loop Studio, have AI draft roles and a blueprint from one sentence, or write JSON by hand.
 
 <details>
-<summary>查看极简示例：codex 写、claude 审循环 AST（JSON）</summary>
+<summary>Minimal example: a Codex coder and Claude reviewer loop AST (JSON)</summary>
 
 ```json
 {
@@ -88,8 +89,8 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 			"type": "sequence",
 			"id": "round",
 			"steps": [
-				{ "type": "step", "id": "code", "roleId": "coder", "promptTemplate": "推进XXX目标实现" },
-				{ "type": "step", "id": "review", "roleId": "reviewer", "promptTemplate": "审查改动，修正问题" }
+				{ "type": "step", "id": "code", "roleId": "coder", "promptTemplate": "Advance implementation toward goal XXX" },
+				{ "type": "step", "id": "review", "roleId": "reviewer", "promptTemplate": "Review changes and fix any issues" }
 			]
 		}
 	}
@@ -97,6 +98,5 @@ Loop 模式把多角色、多会话协作组织成一棵可递归组合的 AST�
 ```
 
 </details>
-
 
 >  If there's any remote work I can help out with, I'd be happy to pitch in and give it my all. Thanks for checking out this project and taking the time to read this.
