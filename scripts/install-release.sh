@@ -27,7 +27,7 @@ Download and install prebuilt native Pik CLI from GitHub Releases and configure 
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/Onion99/pik/pik/scripts/install-release.sh | sh
-  sh install-release.sh [--version=v1.0.0] [--dir=~/.pik/bin] [--no-modify-path]
+  sh install-release.sh [--version=v1.1.0] [--dir=~/.pik/bin] [--no-modify-path]
 
 Environment variables:
   PIK_VERSION          Release tag or version (default: latest release)

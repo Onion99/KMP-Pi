@@ -94,7 +94,7 @@ public class CodexAppServerDriver(
     private val platformSupported: () -> Boolean = ::isCliProcessSupported,
     private val tempFileCreator: (String, String, ByteArray) -> String = ::createPrivateTempFile,
     private val tempFileDeleter: (String) -> Unit = ::deleteTempFileQuietly,
-    private val clientVersion: String = "1.0.0",
+    private val clientVersion: String = "1.1.0",
     private val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : CliDriver {
 

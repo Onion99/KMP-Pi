@@ -92,7 +92,7 @@ public enum class McpClientState {
 
 public data class McpClientOptions(
     val name: String = "pik",
-    val version: String = "1.0.0",
+    val version: String = "1.1.0",
     val title: String? = null,
     val capabilities: McpClientCapabilities = McpClientCapabilities(),
     val protocolVersion: String = LATEST_PROTOCOL_VERSION,

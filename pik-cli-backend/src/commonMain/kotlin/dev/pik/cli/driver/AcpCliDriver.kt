@@ -68,7 +68,7 @@ public open class AcpCliDriver(
     protected val processFactory: LineProcessFactory = DefaultLineProcessFactory,
     protected val executableResolver: (String, String?) -> String? = ::resolveCliExecutable,
     protected val platformSupported: () -> Boolean = ::isCliProcessSupported,
-    protected val clientVersion: String = "1.0.0",
+    protected val clientVersion: String = "1.1.0",
     protected val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
     supportsSessionForkCapability: Boolean = false,
 ) : CliDriver {
