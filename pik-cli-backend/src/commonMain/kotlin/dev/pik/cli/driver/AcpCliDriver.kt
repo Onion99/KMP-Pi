@@ -563,15 +563,19 @@ public open class AcpCliDriver(
                     }
                 }
             } else if (allowLegacySetModelFallback) {
-                runCatching {
-                    conn.client.request(
-                        "session/set_model",
-                        buildJsonObject {
-                            put("sessionId", sessionId)
-                            put("modelId", rawExplicitModel ?: normalizedModel)
-                        },
-                        timeoutMs = 5_000L,
-                    )
+                val targetLegacyModel = rawExplicitModel ?: normalizedModel
+                if (!targetLegacyModel.equals(conn.sessionModels[sessionId], ignoreCase = true)) {
+                    val ok = runCatching {
+                        conn.client.request(
+                            "session/set_model",
+                            buildJsonObject {
+                                put("sessionId", sessionId)
+                                put("modelId", targetLegacyModel)
+                            },
+                            timeoutMs = 5_000L,
+                        )
+                    }.isSuccess
+                    if (ok) conn.sessionModels[sessionId] = targetLegacyModel
                 }
             }
         }
@@ -1079,8 +1083,10 @@ public open class AcpCliDriver(
                 val toolKind = ((p["toolCall"] as? JsonObject)?.str("kind"))?.lowercase()
                 if (toolKind in setOf("read", "search", "think")) {
                     options.firstOrNull { it.acpKind == "allow_once" }?.optionId
+                        ?: options.firstOrNull { it.acpKind == "allow_always" }?.optionId
                 } else {
                     options.firstOrNull { it.acpKind == "reject_once" }?.optionId
+                        ?: options.firstOrNull { it.acpKind == "reject_always" }?.optionId
                 }
             }
             CliPermissionPolicy.ACCEPT_EDITS -> {

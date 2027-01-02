@@ -119,7 +119,7 @@ public class ClaudeStreamJsonDriver(
         supportsMcpPassthrough = true,
     )
 
-    private class ClaudePersistentConnection(
+    private inner class ClaudePersistentConnection(
         val process: StdioLineProcess,
         val tempMcpPath: String?,
         @Volatile var currentModelId: String?,
@@ -146,7 +146,7 @@ public class ClaudeStreamJsonDriver(
 
         override suspend fun close() {
             runCatching { process.close() }
-            tempMcpPath?.let { path -> runCatching { deleteTempFileQuietly(path) } }
+            tempMcpPath?.let { path -> runCatching { tempFileDeleter(path) } }
         }
     }
 
@@ -159,8 +159,10 @@ public class ClaudeStreamJsonDriver(
             ?: return CliProbeStatus(providerId, CliAvailabilityState.NOT_INSTALLED, detail = "'$cmd' not found on PATH")
         val warmStatus = processPool.tryWithIdleResource<ClaudePersistentConnection, CliProbeStatus>(
             providerId = providerId,
-            predicate = { _, conn ->
-                conn.isAlive && (!conn.cachedDiscoveredModels.isNullOrEmpty() || !conn.sessionId.isNullOrBlank())
+            predicate = { key, conn ->
+                conn.isAlive &&
+                    key.configFingerprint.startsWith("$cmd|") &&
+                    (!conn.cachedDiscoveredModels.isNullOrEmpty() || !conn.sessionId.isNullOrBlank())
             },
             block = {
                 CliProbeStatus(
@@ -327,7 +329,7 @@ public class ClaudeStreamJsonDriver(
         val probeReq = CliTurnRequest(
             cwd = cwd,
             model = Model("default", "Claude CLI", api, providerId, ""),
-            thinkingLevel = ThinkingLevel.OFF,
+            thinkingLevel = initialThinkingLevel,
             initialPrompts = emptyList(),
             promptText = "",
             explicitSystemPrompt = explicitSystemPrompt,
@@ -1141,11 +1143,12 @@ public class ClaudeStreamJsonDriver(
         request.permissionPolicy.name,
         request.envPolicy.name,
         request.mcpMode.name,
-        request.forwardedMcpServers.hashCode().toString(),
-        request.explicitSystemPrompt.orEmpty().hashCode().toString(),
-        request.appendSystemPrompt.hashCode().toString(),
+        request.forwardedMcpServers.toString(),
+        request.explicitSystemPrompt.orEmpty(),
+        request.appendSystemPrompt.joinToString("\u0000"),
         request.backendConfig.disallowedTools.joinToString(","),
         request.backendConfig.extraArgs.joinToString(","),
+        request.backendConfig.extraEnv.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" },
     ).joinToString("|")
 
     private fun isExpiredSessionError(msg: String): Boolean {

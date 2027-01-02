@@ -24,6 +24,52 @@ private const val ALL_TYPES_MASK: Int =
     TYPE_NULL or TYPE_BOOLEAN or TYPE_STRING or TYPE_NUMBER or TYPE_INTEGER or TYPE_ARRAY or TYPE_OBJECT
 
 private const val MAX_LISTED_ENUM_VALUES: Int = 20
+private const val MAX_SCHEMA_DEPTH: Int = 512
+
+private class CompiledPattern(
+    val raw: String,
+    val regex: Regex?,
+    val safe: SafeRegex?,
+    val asciiFast: CompiledAsciiCharClass?,
+    val invalid: Boolean,
+) {
+    fun containsMatchIn(text: String): Boolean {
+        if (invalid) return false
+        val fast = asciiFast
+        if (fast != null && regex != null) {
+            return fast.matches(text, regex)
+        }
+        val s = safe
+        if (s != null) {
+            return s.containsMatchIn(text)
+        }
+        return regex?.containsMatchIn(text) ?: false
+    }
+
+    companion object {
+        fun compile(raw: String, cache: MutableMap<String, CompiledPattern>): CompiledPattern {
+            cache[raw]?.let { return it }
+            val compiledRegex = runCatching { Regex(raw) }.getOrNull()
+            val result = if (compiledRegex == null) {
+                CompiledPattern(raw = raw, regex = null, safe = null, asciiFast = null, invalid = true)
+            } else {
+                val ascii = CompiledAsciiCharClass.compile(raw)
+                val safe = if (ascii == null) SafeRegex.compile(raw) else null
+                CompiledPattern(raw = raw, regex = compiledRegex, safe = safe, asciiFast = ascii, invalid = false)
+            }
+            cache[raw] = result
+            return result
+        }
+    }
+}
+
+private fun parseNonNegIntegralLong(prim: JsonPrimitive?): Long? {
+    if (prim == null || prim.isString || prim is JsonNull) return null
+    prim.longOrNull?.let { return it }
+    val d = prim.doubleOrNull ?: return null
+    if (!d.isFinite() || floor(d) != d || !doubleFitsLong(d)) return null
+    return d.toLong()
+}
 
 private const val ENUM_KIND_NULL: Int = 0
 private const val ENUM_KIND_STRING: Int = 1
@@ -962,8 +1008,7 @@ private class CompiledNode(
     val minLength: Long?,
     val maxLength: Long?,
     val patternRaw: String?,
-    val patternRegex: Regex?,
-    val asciiCharClassPattern: CompiledAsciiCharClass? = null,
+    val patternCompiled: CompiledPattern?,
     val formatName: String?,
     val formatChecker: ((String) -> Boolean)?,
     // Numeric constraints (exact 64-bit Long bounds alongside Double fallback)
@@ -994,10 +1039,11 @@ private class CompiledNode(
     val maxProperties: Long?,
     val requiredList: List<String>,
     val requiredSet: Set<String>,
+    var effectiveRequiredSet: Set<String> = requiredSet,
     val properties: Map<String, CompiledNode>?,
     val propKeys: Array<String>? = null,
     val propNodes: Array<CompiledNode>? = null,
-    val patternProperties: List<Pair<Regex, CompiledNode>>?,
+    val patternProperties: List<Pair<CompiledPattern, CompiledNode>>?,
     val additionalPropertiesFalse: Boolean,
     val additionalPropertiesNode: CompiledNode?,
     val propertyNames: CompiledNode?,
@@ -1053,17 +1099,18 @@ public class SchemaValidator internal constructor(
     private val rootNode: CompiledNode
     private val needsCoercionState: Boolean
     private val needsCheckMemo: Boolean
+    private val needsCoercionCheckMemo: Boolean
     internal val usesCoercionState: Boolean get() = needsCoercionState
 
     init {
         val refs = HashMap<String, CompiledNode?>()
-        val regexes = HashMap<String, Regex>()
+        val regexes = HashMap<String, CompiledPattern>()
         val visitedRefs = HashSet<String>()
         val pendingRefs = ArrayDeque<Pair<String, JsonElement>>()
-        rootNode = compileNode(rootSchema, visitedRefs, refs, pendingRefs, regexes)
+        rootNode = compileNode(rootSchema, visitedRefs, refs, pendingRefs, regexes, 0)
         while (pendingRefs.isNotEmpty()) {
             val (ref, targetRaw) = pendingRefs.removeFirst()
-            refs[ref] = compileNode(targetRaw, visitedRefs, refs, pendingRefs, regexes)
+            refs[ref] = compileNode(targetRaw, visitedRefs, refs, pendingRefs, regexes, 0)
         }
         compiledRefs = refs
         linkResolvedRefs(rootNode, HashSet(), HashMap())
@@ -1071,11 +1118,13 @@ public class SchemaValidator internal constructor(
         val graphFlags = analyzeSchemaGraph(rootNode)
         needsCoercionState = graphFlags.needsCoercionState
         needsCheckMemo = graphFlags.needsCheckMemo
+        needsCoercionCheckMemo = graphFlags.needsCoercionCheckMemo
     }
 
     private data class SchemaGraphFlags(
         val needsCoercionState: Boolean,
         val needsCheckMemo: Boolean,
+        val needsCoercionCheckMemo: Boolean,
     )
 
     /**
@@ -1171,6 +1220,7 @@ public class SchemaValidator internal constructor(
         var checkCycle = false
         var checkSharedCombinator = false
         var checkAnyCombinator = false
+        var hasNonConstUnion = false
 
         sp = 0
         pushFrame(root, -1)
@@ -1202,6 +1252,11 @@ public class SchemaValidator internal constructor(
                 }
                 checkColor[node] = 1
                 fExpanded[top] = true
+                if ((node.anyOf != null && node.anyOfConstStrings == null) ||
+                    (node.oneOf != null && node.oneOfConstStrings == null)
+                ) {
+                    hasNonConstUnion = true
+                }
                 if (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node) ||
                     (node.contains != null && (node.restItems != null || node.prefixItems != null)) ||
                     (node.ref != null && node.hasSiblingKeywordsBesidesRef)
@@ -1279,9 +1334,11 @@ public class SchemaValidator internal constructor(
             }
         }
 
+        val resolvedNeedsCheckMemo = checkSharedCombinator || (checkCycle && checkAnyCombinator)
         return SchemaGraphFlags(
             needsCoercionState = coerceCycle || coerceSharedCombinator,
-            needsCheckMemo = checkSharedCombinator || (checkCycle && checkAnyCombinator),
+            needsCheckMemo = resolvedNeedsCheckMemo,
+            needsCoercionCheckMemo = resolvedNeedsCheckMemo || hasNonConstUnion,
         )
     }
 
@@ -1353,6 +1410,13 @@ public class SchemaValidator internal constructor(
                     node.oneOfTypeBuckets = extractTypeBucketUnionDispatch(node.oneOf, typeMaskMemo)
                 }
             }
+            if (node.allOf != null || (node.ref != null && node.hasSiblingKeywordsBesidesRef)) {
+                val merged = HashSet<String>(node.requiredList.size + 4)
+                collectEffectiveRequiredKeys(node, merged, HashSet())
+                node.effectiveRequiredSet = if (merged.isEmpty()) emptySet() else merged
+            } else {
+                node.effectiveRequiredSet = node.requiredSet
+            }
             node.resolvedRef?.let { stack.addLast(it) }
             node.prefixItems?.let { list -> for (i in 0 until list.size) stack.addLast(list[i]) }
             node.restItems?.let { stack.addLast(it) }
@@ -1421,13 +1485,14 @@ public class SchemaValidator internal constructor(
     public fun coerce(value: JsonElement): JsonElement {
         if (!options.coerce) return value
         val state = if (needsCoercionState) CoercionState() else null
+        val sharedMemo = if (needsCoercionCheckMemo) CheckMemo() else null
         val withoutNulls = if (value is JsonObject || value is JsonArray) {
-            dropOptionalNulls(value, rootNode, state)
+            dropOptionalNulls(value, rootNode, state, sharedMemo = sharedMemo)
         } else {
             value
         }
-        val converted = convert(rootNode, withoutNulls, state)
-        return coerceTypes(converted, rootNode, state)
+        val converted = convert(rootNode, withoutNulls, state, sharedMemo)
+        return coerceTypes(converted, rootNode, state, sharedMemo)
     }
 
     /**
@@ -1444,17 +1509,20 @@ public class SchemaValidator internal constructor(
             return ParseResult.Err(errors(value))
         }
         val state = if (needsCoercionState) CoercionState() else null
+        val sharedMemo = if (needsCoercionCheckMemo) CheckMemo() else null
         val withoutNulls = if (value is JsonObject || value is JsonArray) {
-            dropOptionalNulls(value, rootNode, state)
+            dropOptionalNulls(value, rootNode, state, sharedMemo = sharedMemo)
         } else {
             value
         }
-        val converted = convert(rootNode, withoutNulls, state)
-        if (checkCompiled(rootNode, converted, emptySet(), strictInteger = true, checkMemo = if (needsCheckMemo) CheckMemo() else null)) {
+        val converted = convert(rootNode, withoutNulls, state, sharedMemo)
+        if (converted !== value &&
+            checkCompiled(rootNode, converted, emptySet(), strictInteger = true, checkMemo = sharedMemo)
+        ) {
             return ParseResult.Ok(converted)
         }
-        val candidate = coerceTypes(converted, rootNode, state)
-        return if (checkCompiled(rootNode, candidate, emptySet(), strictInteger = false, checkMemo = if (needsCheckMemo) CheckMemo() else null)) {
+        val candidate = coerceTypes(converted, rootNode, state, sharedMemo)
+        return if (checkCompiled(rootNode, candidate, emptySet(), strictInteger = false, checkMemo = sharedMemo)) {
             ParseResult.Ok(candidate)
         } else {
             ParseResult.Err(errors(candidate))
@@ -1469,8 +1537,10 @@ public class SchemaValidator internal constructor(
         visitedRefs: MutableSet<String>,
         refs: MutableMap<String, CompiledNode?>,
         pendingRefs: ArrayDeque<Pair<String, JsonElement>>,
-        regexes: MutableMap<String, Regex>,
+        regexes: MutableMap<String, CompiledPattern>,
+        depth: Int = 0,
     ): CompiledNode {
+        require(depth <= MAX_SCHEMA_DEPTH) { "Schema nesting depth exceeds maximum supported limit ($MAX_SCHEMA_DEPTH)" }
         if (schema is JsonPrimitive && schema.booleanOrNull != null) {
             return CompiledNode(
                 raw = schema,
@@ -1486,7 +1556,7 @@ public class SchemaValidator internal constructor(
                 minLength = null,
                 maxLength = null,
                 patternRaw = null,
-                patternRegex = null,
+                patternCompiled = null,
                 formatName = null,
                 formatChecker = null,
                 minimum = null,
@@ -1542,7 +1612,7 @@ public class SchemaValidator internal constructor(
                 minLength = null,
                 maxLength = null,
                 patternRaw = null,
-                patternRegex = null,
+                patternCompiled = null,
                 formatName = null,
                 formatChecker = null,
                 minimum = null,
@@ -1684,17 +1754,10 @@ public class SchemaValidator internal constructor(
         val typeMask = computeTypeMask(typeNames)
         val singleTypeName = (schema["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-        val minLength = (schema["minLength"] as? JsonPrimitive)?.longOrNull
-        val maxLength = (schema["maxLength"] as? JsonPrimitive)?.longOrNull
+        val minLength = parseNonNegIntegralLong(schema["minLength"] as? JsonPrimitive)
+        val maxLength = parseNonNegIntegralLong(schema["maxLength"] as? JsonPrimitive)
         val patternRaw = (schema["pattern"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        val patternRegex = patternRaw?.let { pat ->
-            regexes[pat] ?: runCatching { Regex(pat) }.getOrNull()?.also { regexes[pat] = it }
-        }
-        val asciiCharClassPattern = if (patternRaw != null && patternRegex != null) {
-            CompiledAsciiCharClass.compile(patternRaw)
-        } else {
-            null
-        }
+        val patternCompiled = patternRaw?.let { pat -> CompiledPattern.compile(pat, regexes) }
         val formatName = (schema["format"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         val formatChecker = formatName?.let { options.formats[it] }
 
@@ -1716,33 +1779,34 @@ public class SchemaValidator internal constructor(
         val hasNumericBounds = minimum != null || maximum != null ||
             exclusiveMinimum != null || exclusiveMaximum != null || compiledMultipleOf != null
 
-        val minItems = (schema["minItems"] as? JsonPrimitive)?.longOrNull
-        val maxItems = (schema["maxItems"] as? JsonPrimitive)?.longOrNull
+        val minItems = parseNonNegIntegralLong(schema["minItems"] as? JsonPrimitive)
+        val maxItems = parseNonNegIntegralLong(schema["maxItems"] as? JsonPrimitive)
         val uniqueItems = (schema["uniqueItems"] as? JsonPrimitive)?.booleanOrNull == true
         val rawItems = schema["items"]
         val itemsIsArray = rawItems is JsonArray
         val rawPrefix = (schema["prefixItems"] as? JsonArray) ?: (rawItems as? JsonArray)
-        val prefixItems = rawPrefix?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
+        val nextDepth = depth + 1
+        val prefixItems = rawPrefix?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
         val restItems = when (rawItems) {
-            is JsonObject, is JsonPrimitive -> compileNode(rawItems, visitedRefs, refs, pendingRefs, regexes)
-            is JsonArray -> schema["additionalItems"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
+            is JsonObject, is JsonPrimitive -> compileNode(rawItems, visitedRefs, refs, pendingRefs, regexes, nextDepth)
+            is JsonArray -> schema["additionalItems"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
             else -> null
         }
-        val contains = schema["contains"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
-        val minContains = (schema["minContains"] as? JsonPrimitive)?.longOrNull ?: 1L
-        val maxContains = (schema["maxContains"] as? JsonPrimitive)?.longOrNull
+        val contains = schema["contains"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
+        val minContains = parseNonNegIntegralLong(schema["minContains"] as? JsonPrimitive) ?: 1L
+        val maxContains = parseNonNegIntegralLong(schema["maxContains"] as? JsonPrimitive)
         val hasArrayConstraints = minItems != null || maxItems != null || uniqueItems ||
             prefixItems != null || restItems != null || contains != null
 
-        val minProperties = (schema["minProperties"] as? JsonPrimitive)?.longOrNull
-        val maxProperties = (schema["maxProperties"] as? JsonPrimitive)?.longOrNull
+        val minProperties = parseNonNegIntegralLong(schema["minProperties"] as? JsonPrimitive)
+        val maxProperties = parseNonNegIntegralLong(schema["maxProperties"] as? JsonPrimitive)
         val requiredList = (schema["required"] as? JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
             .orEmpty()
         val requiredSet = if (requiredList.isEmpty()) emptySet() else requiredList.toHashSet()
         val properties = (schema["properties"] as? JsonObject)?.let { propsObj ->
             HashMap<String, CompiledNode>(propsObj.size * 2).apply {
-                for ((k, v) in propsObj) put(k, compileNode(v, visitedRefs, refs, pendingRefs, regexes))
+                for ((k, v) in propsObj) put(k, compileNode(v, visitedRefs, refs, pendingRefs, regexes, nextDepth))
             }
         }
         val propKeys: Array<String>?
@@ -1765,36 +1829,34 @@ public class SchemaValidator internal constructor(
             propNodes = null
         }
         val patternProperties = (schema["patternProperties"] as? JsonObject)?.let { patObj ->
-            patObj.entries.mapNotNull { (pat, ps) ->
-                val compiled = regexes[pat] ?: runCatching { Regex(pat) }.getOrNull()?.also { regexes[pat] = it }
-                    ?: return@mapNotNull null
-                compiled to compileNode(ps, visitedRefs, refs, pendingRefs, regexes)
+            patObj.entries.map { (pat, ps) ->
+                CompiledPattern.compile(pat, regexes) to compileNode(ps, visitedRefs, refs, pendingRefs, regexes, nextDepth)
             }.takeIf { it.isNotEmpty() }
         }
         val rawAddl = schema["additionalProperties"]
         val additionalPropertiesFalse = rawAddl is JsonPrimitive && rawAddl.booleanOrNull == false
-        val additionalPropertiesNode = if (rawAddl is JsonObject) compileNode(rawAddl, visitedRefs, refs, pendingRefs, regexes) else null
-        val propertyNames = schema["propertyNames"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
+        val additionalPropertiesNode = if (rawAddl is JsonObject) compileNode(rawAddl, visitedRefs, refs, pendingRefs, regexes, nextDepth) else null
+        val propertyNames = schema["propertyNames"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
         val hasObjectConstraints = minProperties != null || maxProperties != null ||
             requiredList.isNotEmpty() || properties != null || patternProperties != null ||
             additionalPropertiesFalse || additionalPropertiesNode != null || propertyNames != null
 
-        val allOf = (schema["allOf"] as? JsonArray)?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
-        val anyOf = (schema["anyOf"] as? JsonArray)?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
-        val oneOf = (schema["oneOf"] as? JsonArray)?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
-        val not = schema["not"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
-        val ifNode = schema["if"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
-        val thenNode = schema["then"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
-        val elseNode = schema["else"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes) }
+        val allOf = (schema["allOf"] as? JsonArray)?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
+        val anyOf = (schema["anyOf"] as? JsonArray)?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
+        val oneOf = (schema["oneOf"] as? JsonArray)?.map { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
+        val not = schema["not"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
+        val ifNode = schema["if"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
+        val thenNode = schema["then"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
+        val elseNode = schema["else"]?.let { compileNode(it, visitedRefs, refs, pendingRefs, regexes, nextDepth) }
         val hasCombinators = allOf != null || anyOf != null || oneOf != null || not != null || ifNode != null
         val anyOfConstStrings = anyOf?.let { extractConstStringUnion(it, exactOnce = false) }
         val oneOfConstStrings = oneOf?.let { extractConstStringUnion(it, exactOnce = true) }
         val hasSiblingConstraintsBesidesUnion = ref != null || hasConst || enumValues != null || typeMask != 0 ||
-            minLength != null || maxLength != null || patternRegex != null || formatChecker != null ||
+            minLength != null || maxLength != null || patternCompiled != null || formatChecker != null ||
             hasNumericBounds || hasArrayConstraints || hasObjectConstraints ||
             allOf != null || not != null || ifNode != null
         val hasSiblingKeywordsBesidesRef = hasConst || enumValues != null || typeMask != 0 ||
-            minLength != null || maxLength != null || patternRegex != null || formatChecker != null ||
+            minLength != null || maxLength != null || patternCompiled != null || formatChecker != null ||
             hasNumericBounds || hasArrayConstraints || hasObjectConstraints || hasCombinators
 
         val declaresObjectMembers = "properties" in schema || "patternProperties" in schema || "additionalProperties" in schema
@@ -1824,8 +1886,7 @@ public class SchemaValidator internal constructor(
             minLength = minLength,
             maxLength = maxLength,
             patternRaw = patternRaw,
-            patternRegex = patternRegex,
-            asciiCharClassPattern = asciiCharClassPattern,
+            patternCompiled = patternCompiled,
             formatName = formatName,
             formatChecker = formatChecker,
             minimum = minimum,
@@ -1920,7 +1981,9 @@ public class SchemaValidator internal constructor(
         activeRefsOnValue: Set<String>,
         strictInteger: Boolean,
         checkMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): Boolean {
+        if (depth > MAX_SCHEMA_DEPTH) return false
         if (checkMemo != null &&
             (node.anyOf != null || node.oneOf != null || node.allOf != null || node.ifNode != null || hasPropOverlap(node) ||
                 (node.contains != null && (node.restItems != null || node.prefixItems != null)) ||
@@ -1929,13 +1992,13 @@ public class SchemaValidator internal constructor(
         ) {
             checkMemo.lookup(node, value, strictInteger)?.let { return it }
             val cutsBefore = checkMemo.cuts
-            val res = checkCompiledBody(node, value, activeRefsOnValue, strictInteger, checkMemo)
+            val res = checkCompiledBody(node, value, activeRefsOnValue, strictInteger, checkMemo, depth)
             if (checkMemo.cuts == cutsBefore) {
                 checkMemo.store(node, value, strictInteger, res)
             }
             return res
         }
-        return checkCompiledBody(node, value, activeRefsOnValue, strictInteger, checkMemo)
+        return checkCompiledBody(node, value, activeRefsOnValue, strictInteger, checkMemo, depth)
     }
 
     private fun checkPureRefChain(
@@ -1944,6 +2007,7 @@ public class SchemaValidator internal constructor(
         initialActiveRefs: Set<String>,
         strictInteger: Boolean,
         checkMemo: CheckMemo?,
+        depth: Int = 0,
     ): Boolean {
         var cur = initialNode
         var curRefs = initialActiveRefs
@@ -1960,7 +2024,7 @@ public class SchemaValidator internal constructor(
                 return true
             }
         }
-        return checkCompiled(cur, value, curRefs, strictInteger, checkMemo)
+        return checkCompiled(cur, value, curRefs, strictInteger, checkMemo, depth)
     }
 
     private fun checkOverflowingNumberBounds(node: CompiledNode, raw: String, num: Double): Boolean {
@@ -1981,17 +2045,19 @@ public class SchemaValidator internal constructor(
         activeRefsOnValue: Set<String>,
         strictInteger: Boolean,
         checkMemo: CheckMemo?,
+        depth: Int = 0,
     ): Boolean {
+        if (depth > MAX_SCHEMA_DEPTH) return false
         node.boolSchema?.let { return it }
 
         val ref = node.ref
         if (ref != null) {
             if (!node.hasSiblingKeywordsBesidesRef) {
-                return checkPureRefChain(node, value, activeRefsOnValue, strictInteger, checkMemo)
+                return checkPureRefChain(node, value, activeRefsOnValue, strictInteger, checkMemo, depth)
             }
             val target = node.resolvedRef ?: resolveCompiledRef(ref) ?: return false
             if (!node.refMayCycle) {
-                if (!checkCompiled(target, value, activeRefsOnValue, strictInteger, checkMemo)) return false
+                if (!checkCompiled(target, value, activeRefsOnValue, strictInteger, checkMemo, depth + 1)) return false
             } else if (ref !in activeRefsOnValue) {
                 if (!checkCompiled(target, value, activeRefsOnValue + ref, strictInteger, checkMemo)) return false
             } else {
@@ -2036,15 +2102,9 @@ public class SchemaValidator internal constructor(
                     if ((minLen != null || maxLen != null) && !checkStringLength(text, minLen, maxLen)) {
                         return false
                     }
-                    val patRegex = node.patternRegex
-                    if (patRegex != null) {
-                        val fastAscii = node.asciiCharClassPattern
-                        val matched = if (fastAscii != null) {
-                            fastAscii.matches(text, patRegex)
-                        } else {
-                            patRegex.containsMatchIn(text)
-                        }
-                        if (!matched) return false
+                    val patCompiled = node.patternCompiled
+                    if (patCompiled != null && !patCompiled.containsMatchIn(text)) {
+                        return false
                     }
                     val fmtCheck = node.formatChecker
                     if (fmtCheck != null && !fmtCheck(text)) return false
@@ -2125,14 +2185,14 @@ public class SchemaValidator internal constructor(
                     if (prefixItems != null) {
                         for (i in value.indices) {
                             if (i < prefixItems.size) {
-                                if (!checkCompiled(prefixItems[i], value[i], emptySet(), strictInteger, checkMemo)) return false
+                                if (!checkCompiled(prefixItems[i], value[i], emptySet(), strictInteger, checkMemo, depth + 1)) return false
                             } else if (restItems != null) {
-                                if (!checkCompiled(restItems, value[i], emptySet(), strictInteger, checkMemo)) return false
+                                if (!checkCompiled(restItems, value[i], emptySet(), strictInteger, checkMemo, depth + 1)) return false
                             }
                         }
                     } else if (restItems != null) {
                         for (i in value.indices) {
-                            if (!checkCompiled(restItems, value[i], emptySet(), strictInteger, checkMemo)) return false
+                            if (!checkCompiled(restItems, value[i], emptySet(), strictInteger, checkMemo, depth + 1)) return false
                         }
                     }
                     val contains = node.contains
@@ -2140,7 +2200,7 @@ public class SchemaValidator internal constructor(
                         val maxContains = node.maxContains
                         var matchCount = 0L
                         for (item in value) {
-                            if (checkCompiled(contains, item, emptySet(), strictInteger, checkMemo)) {
+                            if (checkCompiled(contains, item, emptySet(), strictInteger, checkMemo, depth + 1)) {
                                 matchCount++
                                 if (maxContains != null && matchCount > maxContains) return false
                             }
@@ -2174,13 +2234,13 @@ public class SchemaValidator internal constructor(
                             val propValue = value[pKeys[i]]
                             if (propValue != null) {
                                 matchedCount++
-                                if (!checkCompiled(pNodes[i], propValue, emptySet(), strictInteger, checkMemo)) return false
+                                if (!checkCompiled(pNodes[i], propValue, emptySet(), strictInteger, checkMemo, depth + 1)) return false
                             }
                         }
                         if (addlFalse && matchedCount != value.size) return false
                     } else if (properties != null || patProps != null || addlFalse || addlNode != null || propNames != null) {
                         for ((key, propValue) in value) {
-                            if (propNames != null && !checkCompiled(propNames, JsonPrimitive(key), emptySet(), strictInteger, checkMemo)) {
+                            if (propNames != null && !checkCompiled(propNames, JsonPrimitive(key), emptySet(), strictInteger, checkMemo, depth + 1)) {
                                 return false
                             }
                             var matched = false
@@ -2188,20 +2248,20 @@ public class SchemaValidator internal constructor(
                                 val propNode = properties[key]
                                 if (propNode != null) {
                                     matched = true
-                                    if (!checkCompiled(propNode, propValue, emptySet(), strictInteger, checkMemo)) return false
+                                    if (!checkCompiled(propNode, propValue, emptySet(), strictInteger, checkMemo, depth + 1)) return false
                                 }
                             }
                             if (patProps != null) {
                                 for (p in patProps) {
                                     if (p.first.containsMatchIn(key)) {
                                         matched = true
-                                        if (!checkCompiled(p.second, propValue, emptySet(), strictInteger, checkMemo)) return false
+                                        if (!checkCompiled(p.second, propValue, emptySet(), strictInteger, checkMemo, depth + 1)) return false
                                     }
                                 }
                             }
                             if (!matched) {
                                 if (addlFalse) return false
-                                if (addlNode != null && !checkCompiled(addlNode, propValue, emptySet(), strictInteger, checkMemo)) {
+                                if (addlNode != null && !checkCompiled(addlNode, propValue, emptySet(), strictInteger, checkMemo, depth + 1)) {
                                     return false
                                 }
                             }
@@ -2350,7 +2410,12 @@ public class SchemaValidator internal constructor(
         errors: MutableList<ValidationError>,
         initialActiveRefs: Set<String>,
         validateMemo: ValidateMemo? = null,
+        depth: Int = 0,
     ) {
+        if (depth > MAX_SCHEMA_DEPTH) {
+            errors += ValidationError(path, "depth", "validation nesting depth exceeds maximum limit ($MAX_SCHEMA_DEPTH)")
+            return
+        }
         var node = initialNode
         var activeRefsOnValue = initialActiveRefs
         while (node.boolSchema == null && !node.hasSiblingKeywordsBesidesRef) {
@@ -2438,17 +2503,9 @@ public class SchemaValidator internal constructor(
                     errors += ValidationError(path, "maxLength", "must have at most $maxLen characters")
                 }
             }
-            val patRegex = node.patternRegex
-            if (patRegex != null) {
-                val fastAscii = node.asciiCharClassPattern
-                val matched = if (fastAscii != null) {
-                    fastAscii.matches(text, patRegex)
-                } else {
-                    patRegex.containsMatchIn(text)
-                }
-                if (!matched) {
-                    errors += ValidationError(path, "pattern", "must match pattern /${node.patternRaw}/")
-                }
+            val patCompiled = node.patternCompiled
+            if (patCompiled != null && !patCompiled.containsMatchIn(text)) {
+                errors += ValidationError(path, "pattern", "must match pattern /${node.patternRaw}/")
             }
             val fmtCheck = node.formatChecker
             if (fmtCheck != null && !fmtCheck(text)) {
@@ -2549,26 +2606,37 @@ public class SchemaValidator internal constructor(
                 for (i in value.indices) {
                     val itemPath = appendPointer(path, i.toString())
                     if (i < prefixItems.size) {
-                        validateCompiled(prefixItems[i], value[i], itemPath, errors, emptySet(), validateMemo)
+                        validateCompiled(prefixItems[i], value[i], itemPath, errors, emptySet(), validateMemo, depth + 1)
                     } else if (restItems != null) {
-                        validateCompiled(restItems, value[i], itemPath, errors, emptySet(), validateMemo)
+                        validateCompiled(restItems, value[i], itemPath, errors, emptySet(), validateMemo, depth + 1)
                     }
                 }
             } else if (restItems != null) {
                 for (i in value.indices) {
-                    validateCompiled(restItems, value[i], appendPointer(path, i.toString()), errors, emptySet(), validateMemo)
+                    validateCompiled(restItems, value[i], appendPointer(path, i.toString()), errors, emptySet(), validateMemo, depth + 1)
                 }
             }
 
             val contains = node.contains
             if (contains != null) {
-                val matchCount = value.count { passes(contains, it, sharedMemo = validateMemo?.checkMemo) }.toLong()
-                if (matchCount < node.minContains) {
-                    errors += ValidationError(path, "contains", "must contain at least ${node.minContains} matching item(s)")
+                val minC = node.minContains
+                val maxC = node.maxContains
+                var matchCount = 0L
+                for (i in value.indices) {
+                    if (passes(contains, value[i], sharedMemo = validateMemo?.checkMemo)) {
+                        matchCount++
+                        if (maxC != null) {
+                            if (matchCount > maxC) break
+                        } else if (matchCount >= minC) {
+                            break
+                        }
+                    }
                 }
-                val maxContains = node.maxContains
-                if (maxContains != null && matchCount > maxContains) {
-                    errors += ValidationError(path, "maxContains", "must contain at most $maxContains matching item(s)")
+                if (matchCount < minC) {
+                    errors += ValidationError(path, "contains", "must contain at least $minC matching item(s)")
+                }
+                if (maxC != null && matchCount > maxC) {
+                    errors += ValidationError(path, "maxContains", "must contain at most $maxC matching item(s)")
                 }
             }
         }
@@ -2598,21 +2666,21 @@ public class SchemaValidator internal constructor(
                 for ((key, propValue) in value) {
                     val propPath = appendPointer(path, key)
                     if (propNames != null) {
-                        validateCompiled(propNames, JsonPrimitive(key), propPath, errors, emptySet(), validateMemo)
+                        validateCompiled(propNames, JsonPrimitive(key), propPath, errors, emptySet(), validateMemo, depth + 1)
                     }
                     var matched = false
                     if (properties != null) {
                         val propNode = properties[key]
                         if (propNode != null) {
                             matched = true
-                            validateCompiled(propNode, propValue, propPath, errors, emptySet(), validateMemo)
+                            validateCompiled(propNode, propValue, propPath, errors, emptySet(), validateMemo, depth + 1)
                         }
                     }
                     if (patProps != null) {
                         for ((regex, patNode) in patProps) {
                             if (regex.containsMatchIn(key)) {
                                 matched = true
-                                validateCompiled(patNode, propValue, propPath, errors, emptySet(), validateMemo)
+                                validateCompiled(patNode, propValue, propPath, errors, emptySet(), validateMemo, depth + 1)
                             }
                         }
                     }
@@ -2620,7 +2688,7 @@ public class SchemaValidator internal constructor(
                         if (addlFalse) {
                             errors += ValidationError(propPath, "additionalProperties", "unexpected property \"$key\"")
                         } else if (addlNode != null) {
-                            validateCompiled(addlNode, propValue, propPath, errors, emptySet(), validateMemo)
+                            validateCompiled(addlNode, propValue, propPath, errors, emptySet(), validateMemo, depth + 1)
                         }
                     }
                 }
@@ -2654,9 +2722,24 @@ public class SchemaValidator internal constructor(
                         errors += ValidationError(path, "anyOf", "must match at least one schema in anyOf")
                     }
                 } else {
-                    node.anyOf?.let { branches ->
-                        if (branches.none { passes(it, value, activeRefsOnValue, sharedCheckMemo) }) {
+                    val anyOfBuckets = node.anyOfTypeBuckets
+                    if (anyOfBuckets != null) {
+                        val candidates = anyOfBuckets.candidatesFor(value)
+                        var matchedAny = false
+                        for (i in candidates.indices) {
+                            if (passes(candidates[i], value, activeRefsOnValue, sharedCheckMemo)) {
+                                matchedAny = true
+                                break
+                            }
+                        }
+                        if (!matchedAny) {
                             errors += ValidationError(path, "anyOf", "must match at least one schema in anyOf")
+                        }
+                    } else {
+                        node.anyOf?.let { branches ->
+                            if (branches.none { passes(it, value, activeRefsOnValue, sharedCheckMemo) }) {
+                                errors += ValidationError(path, "anyOf", "must match at least one schema in anyOf")
+                            }
                         }
                     }
                 }
@@ -2705,10 +2788,12 @@ public class SchemaValidator internal constructor(
                         )
                     }
                 } else {
-                    node.oneOf?.let { branches ->
+                    val oneOfBuckets = node.oneOfTypeBuckets
+                    if (oneOfBuckets != null) {
+                        val candidates = oneOfBuckets.candidatesFor(value)
                         var matchCount = 0
-                        for (b in branches) {
-                            if (passes(b, value, activeRefsOnValue, sharedCheckMemo)) {
+                        for (i in candidates.indices) {
+                            if (passes(candidates[i], value, activeRefsOnValue, sharedCheckMemo)) {
                                 matchCount++
                                 if (matchCount > 1) break
                             }
@@ -2720,6 +2805,24 @@ public class SchemaValidator internal constructor(
                                 "oneOf",
                                 "must match exactly one schema in oneOf ($suffix)",
                             )
+                        }
+                    } else {
+                        node.oneOf?.let { branches ->
+                            var matchCount = 0
+                            for (b in branches) {
+                                if (passes(b, value, activeRefsOnValue, sharedCheckMemo)) {
+                                    matchCount++
+                                    if (matchCount > 1) break
+                                }
+                            }
+                            if (matchCount != 1) {
+                                val suffix = if (matchCount == 0) "matched 0" else "matched multiple"
+                                errors += ValidationError(
+                                    path,
+                                    "oneOf",
+                                    "must match exactly one schema in oneOf ($suffix)",
+                                )
+                            }
                         }
                     }
                 }
@@ -2773,7 +2876,10 @@ public class SchemaValidator internal constructor(
         initialNode: CompiledNode,
         state: CoercionState?,
         extraRequired: Set<String> = emptySet(),
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
+        if (depth > MAX_SCHEMA_DEPTH) return value
         var node = initialNode
         while (node.boolSchema == null && !node.hasSiblingKeywordsBesidesRef && (state == null || !node.refMayCycle)) {
             val r = node.ref ?: break
@@ -2787,20 +2893,16 @@ public class SchemaValidator internal constructor(
         val allOf = node.allOf
         val hasSiblings = node.hasSiblingKeywordsBesidesRef
 
-        // Compute merged required set once when composing across $ref + siblings or allOf
-        val effectiveRequired: Set<String> = if (cur is JsonObject && (allOf != null || (ref != null && hasSiblings))) {
-            val merged = HashSet<String>(extraRequired.size + node.requiredList.size + 4)
-            merged.addAll(extraRequired)
-            collectEffectiveRequiredKeys(node, merged, HashSet())
-            if (merged.isEmpty()) emptySet() else merged
-        } else if (extraRequired.isEmpty()) {
-            node.requiredSet
-        } else if (node.requiredSet.isEmpty()) {
+        // Use compile-time precomputed effectiveRequiredSet (O(1), zero per-object DFS/allocation)
+        val baseRequired = node.effectiveRequiredSet
+        val effectiveRequired: Set<String> = if (extraRequired.isEmpty()) {
+            baseRequired
+        } else if (baseRequired.isEmpty()) {
             extraRequired
         } else {
-            HashSet<String>(extraRequired.size + node.requiredSet.size).apply {
+            HashSet<String>(extraRequired.size + baseRequired.size).apply {
                 addAll(extraRequired)
-                addAll(node.requiredSet)
+                addAll(baseRequired)
             }
         }
 
@@ -2815,12 +2917,12 @@ public class SchemaValidator internal constructor(
             if (ref != null) {
                 val target = node.resolvedRef ?: resolveCompiledRef(ref) ?: return cur
                 if (state == null) {
-                    cur = dropOptionalNulls(cur, target, null, effectiveRequired)
+                    cur = dropOptionalNulls(cur, target, null, effectiveRequired, sharedMemo, depth + 1)
                 } else {
                     val enterVal = cur
                     if (!state.enterDrop(node, enterVal, CoercionState.STAGE_REF)) return cur
                     cur = try {
-                        dropOptionalNulls(cur, target, state, effectiveRequired)
+                        dropOptionalNulls(cur, target, state, effectiveRequired, sharedMemo, depth + 1)
                     } finally {
                         state.leaveDrop(node, enterVal, CoercionState.STAGE_REF)
                     }
@@ -2840,14 +2942,14 @@ public class SchemaValidator internal constructor(
                         member
                     }
                     if (seenAllOf != null && !seenAllOf.add(dedupKey)) continue
-                    cur = dropOptionalNulls(cur, member, state, effectiveRequired)
+                    cur = dropOptionalNulls(cur, member, state, effectiveRequired, sharedMemo, depth + 1)
                 }
             }
 
-            if (cur is JsonObject && (node.anyOf != null || node.oneOf != null) && !passes(node, cur)) {
-                cur = dropOptionalNullsInUnion(cur, node, node.anyOf, node.anyOfTagged, isOneOf = false, state = state, extraRequired = effectiveRequired)
+            if (cur is JsonObject && (node.anyOf != null || node.oneOf != null) && !passes(node, cur, sharedMemo = sharedMemo)) {
+                cur = dropOptionalNullsInUnion(cur, node, node.anyOf, node.anyOfConstStrings, node.anyOfTagged, node.anyOfTypeBuckets, isOneOf = false, state = state, extraRequired = effectiveRequired, sharedMemo = sharedMemo, depth = depth + 1)
                 if (cur is JsonObject) {
-                    cur = dropOptionalNullsInUnion(cur, node, node.oneOf, node.oneOfTagged, isOneOf = true, state = state, extraRequired = effectiveRequired)
+                    cur = dropOptionalNullsInUnion(cur, node, node.oneOf, node.oneOfConstStrings, node.oneOfTagged, node.oneOfTypeBuckets, isOneOf = true, state = state, extraRequired = effectiveRequired, sharedMemo = sharedMemo, depth = depth + 1)
                 }
             }
 
@@ -2857,7 +2959,7 @@ public class SchemaValidator internal constructor(
                     for (idx in cur.indices) {
                         val item = cur[idx]
                         val itemNode = itemNodeAt(node, idx)
-                        val next = if (itemNode != null) dropOptionalNulls(item, itemNode, state) else item
+                        val next = if (itemNode != null) dropOptionalNulls(item, itemNode, state, sharedMemo = sharedMemo, depth = depth + 1) else item
                         if (out != null) {
                             out.add(next)
                         } else if (next !== item) {
@@ -2872,8 +2974,65 @@ public class SchemaValidator internal constructor(
                     val props = node.properties
                     val patProps = node.patternProperties
                     val addl = node.additionalPropertiesNode
+                    val pKeys = node.propKeys
+                    val pNodes = node.propNodes
                     if (props == null && patProps == null && addl == null) {
                         cur
+                    } else if (pKeys != null && pNodes != null && patProps == null && addl == null &&
+                        (pKeys.size <= 16 || pKeys.size <= cur.size * 2)
+                    ) {
+                        var changedIdx = -1
+                        var changedVal: JsonElement? = null
+                        var droppedKey = false
+                        for (i in pKeys.indices) {
+                            val k = pKeys[i]
+                            val orig = cur[k] ?: continue
+                            val propNode = pNodes[i]
+                            if (orig is JsonNull &&
+                                k !in effectiveRequired &&
+                                propNode.boolSchema != false &&
+                                isRefChainResolved(propNode) &&
+                                !passes(propNode, JsonNull, sharedMemo = sharedMemo)
+                            ) {
+                                changedIdx = i
+                                droppedKey = true
+                                break
+                            }
+                            val next = dropOptionalNulls(orig, propNode, state, sharedMemo = sharedMemo, depth = depth + 1)
+                            if (next !== orig) {
+                                changedIdx = i
+                                changedVal = next
+                                break
+                            }
+                        }
+                        if (changedIdx < 0) {
+                            cur
+                        } else {
+                            val out = LinkedHashMap<String, JsonElement>(cur.size * 2)
+                            out.putAll(cur)
+                            if (droppedKey) {
+                                out.remove(pKeys[changedIdx])
+                            } else {
+                                out[pKeys[changedIdx]] = changedVal!!
+                            }
+                            for (i in (changedIdx + 1) until pKeys.size) {
+                                val k = pKeys[i]
+                                val orig = out[k] ?: continue
+                                val propNode = pNodes[i]
+                                if (orig is JsonNull &&
+                                    k !in effectiveRequired &&
+                                    propNode.boolSchema != false &&
+                                    isRefChainResolved(propNode) &&
+                                    !passes(propNode, JsonNull, sharedMemo = sharedMemo)
+                                ) {
+                                    out.remove(k)
+                                } else {
+                                    val next = dropOptionalNulls(orig, propNode, state, sharedMemo = sharedMemo, depth = depth + 1)
+                                    if (next !== orig) out[k] = next
+                                }
+                            }
+                            JsonObject(out)
+                        }
                     } else {
                         var out: LinkedHashMap<String, JsonElement>? = null
                         var idx = 0
@@ -2884,7 +3043,7 @@ public class SchemaValidator internal constructor(
                                     key !in effectiveRequired &&
                                     propNode.boolSchema != false &&
                                     isRefChainResolved(propNode) &&
-                                    !passes(propNode, JsonNull)
+                                    !passes(propNode, JsonNull, sharedMemo = sharedMemo)
                                 ) {
                                     if (out == null) {
                                         out = copyPrefixEntries(cur, idx)
@@ -2892,10 +3051,10 @@ public class SchemaValidator internal constructor(
                                     idx++
                                     continue
                                 }
-                                var next = dropOptionalNulls(v, propNode, state)
+                                var next = dropOptionalNulls(v, propNode, state, sharedMemo = sharedMemo, depth = depth + 1)
                                 if (patProps != null) {
                                     for ((regex, ps) in patProps) {
-                                        if (regex.containsMatchIn(key)) next = dropOptionalNulls(next, ps, state)
+                                        if (regex.containsMatchIn(key)) next = dropOptionalNulls(next, ps, state, sharedMemo = sharedMemo, depth = depth + 1)
                                     }
                                 }
                                 if (out != null) {
@@ -2911,12 +3070,12 @@ public class SchemaValidator internal constructor(
                                     for ((regex, ps) in patProps) {
                                         if (regex.containsMatchIn(key)) {
                                             matched = true
-                                            next = dropOptionalNulls(next, ps, state)
+                                            next = dropOptionalNulls(next, ps, state, sharedMemo = sharedMemo, depth = depth + 1)
                                         }
                                     }
                                 }
                                 if (!matched && addl != null) {
-                                    next = dropOptionalNulls(v, addl, state)
+                                    next = dropOptionalNulls(v, addl, state, sharedMemo = sharedMemo, depth = depth + 1)
                                 }
                                 if (out != null) {
                                     out[key] = next
@@ -2963,12 +3122,16 @@ public class SchemaValidator internal constructor(
         value: JsonObject,
         node: CompiledNode,
         branches: List<CompiledNode>?,
+        constStrings: Set<String>?,
         tagged: TaggedUnionDispatch?,
+        typeBuckets: TypeBucketUnionDispatch?,
         isOneOf: Boolean,
         state: CoercionState?,
         extraRequired: Set<String>,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
-        if (branches == null) return value
+        if (branches == null || constStrings != null) return value
         val unionStage = if (isOneOf) CoercionState.STAGE_UNION_ONE else CoercionState.STAGE_UNION_ANY
         if (state != null) {
             state.lookupDropUnion(node, isOneOf, value, extraRequired)?.let { return it }
@@ -2978,12 +3141,12 @@ public class SchemaValidator internal constructor(
             if (taggedCandidates.size == 1) {
                 val branch = taggedCandidates[0]
                 if (state == null) {
-                    return dropOptionalNulls(value, branch, null, extraRequired)
+                    return dropOptionalNulls(value, branch, null, extraRequired, sharedMemo, depth + 1)
                 }
                 if (!state.enterDrop(node, value, unionStage)) return value
                 val cutsBefore = state.cuts
                 return try {
-                    val res = dropOptionalNulls(value, branch, state, extraRequired)
+                    val res = dropOptionalNulls(value, branch, state, extraRequired, sharedMemo, depth + 1)
                     if (state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, extraRequired, res)
                     res
                 } finally {
@@ -2993,13 +3156,19 @@ public class SchemaValidator internal constructor(
             state?.storeDropUnion(node, isOneOf, value, extraRequired, value)
             return value
         }
-        // Untagged union: only adopt a branch's optional-null drop if it makes the object pass the union
+        val candidateBranches: List<CompiledNode> = if (typeBuckets != null) {
+            val arr = typeBuckets.candidatesFor(value)
+            if (arr.isEmpty()) return value
+            arr.asList()
+        } else {
+            branches
+        }
         if (state != null && !state.enterDrop(node, value, unionStage)) return value
         val cutsBefore = state?.cuts ?: 0
         return try {
-            for (branch in branches) {
-                val candidate = dropOptionalNulls(value, branch, state, extraRequired)
-                if (candidate !== value && passes(branch, candidate) && passes(node, candidate)) {
+            for (branch in candidateBranches) {
+                val candidate = dropOptionalNulls(value, branch, state, extraRequired, sharedMemo, depth + 1)
+                if (candidate !== value && passes(branch, candidate, sharedMemo = sharedMemo) && passes(node, candidate, sharedMemo = sharedMemo)) {
                     if (state != null && state.cuts == cutsBefore) state.storeDropUnion(node, isOneOf, value, extraRequired, candidate)
                     return candidate
                 }
@@ -3011,7 +3180,14 @@ public class SchemaValidator internal constructor(
         }
     }
 
-    private fun convert(initialNode: CompiledNode, value: JsonElement, state: CoercionState?): JsonElement {
+    private fun convert(
+        initialNode: CompiledNode,
+        value: JsonElement,
+        state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
+    ): JsonElement {
+        if (depth > MAX_SCHEMA_DEPTH) return value
         var node = initialNode
         while (node.boolSchema == null && !node.hasSiblingKeywordsBesidesRef && (state == null || !node.refMayCycle)) {
             val r = node.ref ?: break
@@ -3028,28 +3204,34 @@ public class SchemaValidator internal constructor(
             val origRefVal = cur
             val cutsBefore = state.cuts
             return try {
-                val res = convertRefAndBody(node, origRefVal, state)
+                val res = convertRefAndBody(node, origRefVal, state, sharedMemo, depth)
                 if (state.cuts == cutsBefore) state.storeConvertRefSib(node, origRefVal, res)
                 res
             } finally {
                 state.leaveConvert(node, origRefVal, CoercionState.STAGE_NODE)
             }
         }
-        return convertRefAndBody(node, cur, state)
+        return convertRefAndBody(node, cur, state, sharedMemo, depth)
     }
 
-    private fun convertRefAndBody(node: CompiledNode, initialCur: JsonElement, state: CoercionState?): JsonElement {
+    private fun convertRefAndBody(
+        node: CompiledNode,
+        initialCur: JsonElement,
+        state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
+    ): JsonElement {
         var cur = initialCur
         val ref = node.ref
         if (ref != null) {
             val target = node.resolvedRef ?: resolveCompiledRef(ref) ?: return cur
             cur = if (state == null) {
-                convert(target, cur, null)
+                convert(target, cur, null, sharedMemo, depth + 1)
             } else {
                 val enterVal = cur
                 if (!state.enterConvert(node, enterVal, CoercionState.STAGE_REF)) return cur
                 try {
-                    convert(target, cur, state)
+                    convert(target, cur, state, sharedMemo, depth + 1)
                 } finally {
                     state.leaveConvert(node, enterVal, CoercionState.STAGE_REF)
                 }
@@ -3065,7 +3247,7 @@ public class SchemaValidator internal constructor(
             if (enumStrSet != null) {
                 if (cur is JsonPrimitive && cur.isString && cur.content in enumStrSet) return cur
                 val candidate = tryToString(cur)
-                if (candidate != null && candidate != cur && candidate.content in enumStrSet && passes(node, candidate)) {
+                if (candidate != null && candidate != cur && candidate.content in enumStrSet && passes(node, candidate, sharedMemo = sharedMemo)) {
                     return candidate
                 }
                 return cur
@@ -3093,7 +3275,7 @@ public class SchemaValidator internal constructor(
                                 } else {
                                     true
                                 }
-                                if (validForKind && passes(node, candidate)) return candidate
+                                if (validForKind && passes(node, candidate, sharedMemo = sharedMemo)) return candidate
                             }
                         }
                     }
@@ -3105,15 +3287,15 @@ public class SchemaValidator internal constructor(
             }
             for (member in values) {
                 val candidate = convertLiteral(member, cur)
-                if (candidate != cur && passes(node, candidate)) return candidate
+                if (candidate != cur && passes(node, candidate, sharedMemo = sharedMemo)) return candidate
             }
             return cur
         }
         node.anyOf?.let { branches ->
-            return convertUnion(node, branches, node.anyOfTagged, isOneOf = false, value = cur, state = state)
+            return convertUnion(node, branches, node.anyOfConstStrings, node.anyOfTagged, node.anyOfTypeBuckets, isOneOf = false, value = cur, state = state, sharedMemo = sharedMemo, depth = depth + 1)
         }
         node.oneOf?.let { branches ->
-            return convertUnion(node, branches, node.oneOfTagged, isOneOf = true, value = cur, state = state)
+            return convertUnion(node, branches, node.oneOfConstStrings, node.oneOfTagged, node.oneOfTypeBuckets, isOneOf = true, value = cur, state = state, sharedMemo = sharedMemo, depth = depth + 1)
         }
         node.allOf?.let { members ->
             if (state != null) {
@@ -3130,9 +3312,9 @@ public class SchemaValidator internal constructor(
                             member
                         }
                         if (seenAllOf != null && !seenAllOf.add(dedupKey)) continue
-                        next = convert(member, next, state)
+                        next = convert(member, next, state, sharedMemo, depth + 1)
                     }
-                    val res = convertObjectMembersIfDeclared(node, next, state)
+                    val res = convertObjectMembersIfDeclared(node, next, state, sharedMemo, depth)
                     if (state.cuts == cutsBefore) state.storeConvertAllOf(node, cur, res)
                     res
                 } finally {
@@ -3141,9 +3323,9 @@ public class SchemaValidator internal constructor(
             }
             var next = cur
             for (member in members) {
-                next = convert(member, next, null)
+                next = convert(member, next, null, sharedMemo, depth + 1)
             }
-            return convertObjectMembersIfDeclared(node, next, null)
+            return convertObjectMembersIfDeclared(node, next, null, sharedMemo, depth)
         }
 
         return when (node.singleTypeName) {
@@ -3152,9 +3334,9 @@ public class SchemaValidator internal constructor(
             "integer" -> tryToInteger(cur) ?: cur
             "boolean" -> tryToBoolean(cur) ?: cur
             "null" -> tryToNull(cur) ?: cur
-            "array" -> convertArray(node, cur, state)
-            "object" -> convertObject(node, cur, state)
-            null -> convertUntypedOrMultiType(node, cur, state)
+            "array" -> convertArray(node, cur, state, sharedMemo, depth)
+            "object" -> convertObject(node, cur, state, sharedMemo, depth)
+            null -> convertUntypedOrMultiType(node, cur, state, sharedMemo, depth)
             else -> cur
         }
     }
@@ -3163,13 +3345,15 @@ public class SchemaValidator internal constructor(
         node: CompiledNode,
         value: JsonElement,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
         val mask = node.typeMask
         if (mask == 0) {
             return if (value is JsonObject && (node.properties != null || node.patternProperties != null || node.additionalPropertiesNode != null)) {
-                convertObject(node, value, state)
+                convertObject(node, value, state, sharedMemo, depth)
             } else if (node.declaresArrayMembers && (value is JsonArray || (node.properties == null && node.patternProperties == null))) {
-                convertArray(node, value, state)
+                convertArray(node, value, state, sharedMemo, depth)
             } else {
                 value
             }
@@ -3182,19 +3366,16 @@ public class SchemaValidator internal constructor(
                 "integer" -> tryToInteger(value) ?: value
                 "boolean" -> tryToBoolean(value) ?: value
                 "null" -> tryToNull(value) ?: value
-                "array" -> convertArray(node, value, state)
-                "object" -> convertObject(node, value, state)
+                "array" -> convertArray(node, value, state, sharedMemo, depth)
+                "object" -> convertObject(node, value, state, sharedMemo, depth)
                 else -> value
             }
         }
-        // Multi-type union (e.g. ["array", "null"], ["array", "string"], ["integer", "null"]):
-        // Recurse into matching container types first, and NEVER wrap/corrupt a value that already
-        // matches an allowed member type (e.g. null in ["array", "null"] must NOT become [0]).
         if (value is JsonObject && (mask and TYPE_OBJECT) != 0 && node.declaresObjectMembers) {
-            return convertObject(node, value, state)
+            return convertObject(node, value, state, sharedMemo, depth)
         }
         if (value is JsonArray && (mask and TYPE_ARRAY) != 0 && node.declaresArrayMembers) {
-            return convertArray(node, value, state)
+            return convertArray(node, value, state, sharedMemo, depth)
         }
         if (matchesTypeMask(value, mask, strictInteger = true)) {
             return value
@@ -3206,11 +3387,11 @@ public class SchemaValidator internal constructor(
                 "integer" -> tryToInteger(value) ?: value
                 "boolean" -> tryToBoolean(value) ?: value
                 "null" -> tryToNull(value) ?: value
-                "array" -> convertArray(node, value, state)
-                "object" -> convertObject(node, value, state)
+                "array" -> convertArray(node, value, state, sharedMemo, depth)
+                "object" -> convertObject(node, value, state, sharedMemo, depth)
                 else -> value
             }
-            if (candidate !== value && candidate != value && passes(node, candidate)) {
+            if (candidate !== value && candidate != value && passes(node, candidate, sharedMemo = sharedMemo)) {
                 return candidate
             }
         }
@@ -3220,32 +3401,54 @@ public class SchemaValidator internal constructor(
     private fun convertUnion(
         node: CompiledNode,
         branches: List<CompiledNode>,
+        constStrings: Set<String>?,
         tagged: TaggedUnionDispatch?,
+        typeBuckets: TypeBucketUnionDispatch?,
         isOneOf: Boolean,
         value: JsonElement,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
+        // O(1) fast path for large const-string unions
+        if (constStrings != null) {
+            if (value is JsonPrimitive && value.isString && value.content in constStrings) {
+                return convertObjectMembersIfDeclared(node, value, state, sharedMemo, depth)
+            }
+            val coerced = tryToString(value)
+            if (coerced != null && coerced.content in constStrings) {
+                if (!node.hasSiblingConstraintsBesidesUnion || passes(node, coerced, sharedMemo = sharedMemo)) {
+                    return coerced
+                }
+            }
+            return convertObjectMembersIfDeclared(node, value, state, sharedMemo, depth)
+        }
         if (state == null) {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = true)
             val searchBranches = taggedCandidates ?: branches
-            for (branch in searchBranches) {
-                if (passes(branch, value)) {
-                    return convertObjectMembersIfDeclared(node, value, null)
+            val initialPassBranches = if (taggedCandidates == null && typeBuckets != null) {
+                typeBuckets.candidatesFor(value).asList()
+            } else {
+                searchBranches
+            }
+            for (branch in initialPassBranches) {
+                if (passes(branch, value, sharedMemo = sharedMemo)) {
+                    return convertObjectMembersIfDeclared(node, value, null, sharedMemo, depth)
                 }
             }
             val singleTaggedExact = isOneOf && tagged != null && taggedCandidates != null &&
                 taggedCandidates.size == 1 && !node.hasSiblingConstraintsBesidesUnion
             val needFullNodeCheck = (isOneOf && !singleTaggedExact) || node.hasSiblingConstraintsBesidesUnion
             for (branch in searchBranches) {
-                val candidate = convertObjectMembersIfDeclared(node, convert(branch, value, null), null)
+                val candidate = convertObjectMembersIfDeclared(node, convert(branch, value, null, sharedMemo, depth + 1), null, sharedMemo, depth)
                 val matched = if (needFullNodeCheck) {
-                    passes(branch, candidate) && passes(node, candidate)
+                    passes(branch, candidate, sharedMemo = sharedMemo) && passes(node, candidate, sharedMemo = sharedMemo)
                 } else {
-                    passes(branch, candidate)
+                    passes(branch, candidate, sharedMemo = sharedMemo)
                 }
                 if (matched) return candidate
             }
-            return convertObjectMembersIfDeclared(node, value, null)
+            return convertObjectMembersIfDeclared(node, value, null, sharedMemo, depth)
         }
         val unionStage = if (isOneOf) CoercionState.STAGE_UNION_ONE else CoercionState.STAGE_UNION_ANY
         state.lookupConvertUnion(node, isOneOf, value)?.let { return it }
@@ -3254,9 +3457,14 @@ public class SchemaValidator internal constructor(
         return try {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = true)
             val searchBranches = taggedCandidates ?: branches
-            for (branch in searchBranches) {
-                if (passes(branch, value)) {
-                    val res = convertObjectMembersIfDeclared(node, value, state)
+            val initialPassBranches = if (taggedCandidates == null && typeBuckets != null) {
+                typeBuckets.candidatesFor(value).asList()
+            } else {
+                searchBranches
+            }
+            for (branch in initialPassBranches) {
+                if (passes(branch, value, sharedMemo = sharedMemo)) {
+                    val res = convertObjectMembersIfDeclared(node, value, state, sharedMemo, depth)
                     if (state.cuts == cutsBefore) state.storeConvertUnion(node, isOneOf, value, res)
                     return res
                 }
@@ -3265,18 +3473,18 @@ public class SchemaValidator internal constructor(
                 taggedCandidates.size == 1 && !node.hasSiblingConstraintsBesidesUnion
             val needFullNodeCheck = (isOneOf && !singleTaggedExact) || node.hasSiblingConstraintsBesidesUnion
             for (branch in searchBranches) {
-                val candidate = convertObjectMembersIfDeclared(node, convert(branch, value, state), state)
+                val candidate = convertObjectMembersIfDeclared(node, convert(branch, value, state, sharedMemo, depth + 1), state, sharedMemo, depth)
                 val matched = if (needFullNodeCheck) {
-                    passes(branch, candidate) && passes(node, candidate)
+                    passes(branch, candidate, sharedMemo = sharedMemo) && passes(node, candidate, sharedMemo = sharedMemo)
                 } else {
-                    passes(branch, candidate)
+                    passes(branch, candidate, sharedMemo = sharedMemo)
                 }
                 if (matched) {
                     if (state.cuts == cutsBefore) state.storeConvertUnion(node, isOneOf, value, candidate)
                     return candidate
                 }
             }
-            val fallback = convertObjectMembersIfDeclared(node, value, state)
+            val fallback = convertObjectMembersIfDeclared(node, value, state, sharedMemo, depth)
             if (state.cuts == cutsBefore) state.storeConvertUnion(node, isOneOf, value, fallback)
             fallback
         } finally {
@@ -3311,13 +3519,17 @@ public class SchemaValidator internal constructor(
         node: CompiledNode,
         value: JsonElement,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement =
-        if (node.declaresObjectMembers) convertObject(node, value, state) else value
+        if (node.declaresObjectMembers) convertObject(node, value, state, sharedMemo, depth) else value
 
     private fun convertArray(
         node: CompiledNode,
         value: JsonElement,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
         val prefix = node.prefixItems
         if (prefix != null) {
@@ -3327,7 +3539,7 @@ public class SchemaValidator internal constructor(
             for (idx in value.indices) {
                 val item = value[idx]
                 val sub = if (idx < prefix.size) prefix[idx] else rest
-                val next = if (sub != null) convert(sub, item, state) else item
+                val next = if (sub != null) convert(sub, item, state, sharedMemo, depth + 1) else item
                 if (out != null) {
                     out.add(next)
                 } else if (next !== item) {
@@ -3344,7 +3556,7 @@ public class SchemaValidator internal constructor(
             var out: ArrayList<JsonElement>? = null
             for (idx in value.indices) {
                 val item = value[idx]
-                val next = convert(itemNode, item, state)
+                val next = convert(itemNode, item, state, sharedMemo, depth + 1)
                 if (out != null) {
                     out.add(next)
                 } else if (next !== item) {
@@ -3355,14 +3567,13 @@ public class SchemaValidator internal constructor(
             }
             return if (out != null) JsonArray(out) else value
         }
-        // Wrap single non-array value into a 1-element array (guarded against recursive array cycles)
         if (state == null) {
-            val wrapped = if (itemNode != null) convert(itemNode, value, null) else value
+            val wrapped = if (itemNode != null) convert(itemNode, value, null, sharedMemo, depth + 1) else value
             return JsonArray(listOf(wrapped))
         }
         if (!state.enterConvert(node, value, CoercionState.STAGE_ARR_WRAP)) return value
         return try {
-            val wrapped = if (itemNode != null) convert(itemNode, value, state) else value
+            val wrapped = if (itemNode != null) convert(itemNode, value, state, sharedMemo, depth + 1) else value
             JsonArray(listOf(wrapped))
         } finally {
             state.leaveConvert(node, value, CoercionState.STAGE_ARR_WRAP)
@@ -3373,6 +3584,8 @@ public class SchemaValidator internal constructor(
         node: CompiledNode,
         value: JsonElement,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
         if (value !is JsonObject) return value
         val props = node.properties
@@ -3386,9 +3599,6 @@ public class SchemaValidator internal constructor(
         }
         val cutsBefore = state?.cuts ?: 0
         try {
-
-        // Zero-iterator fast path when only fixed `properties` exist (common in tagged unions & allOf bases):
-        // check declared keys first and only copy/iterate `value` if a property actually changes!
         val pKeys = node.propKeys
         val pNodes = node.propNodes
         if (pKeys != null && pNodes != null && patProps == null && addl == null &&
@@ -3398,7 +3608,7 @@ public class SchemaValidator internal constructor(
             var changedVal: JsonElement? = null
             for (i in pKeys.indices) {
                 val orig = value[pKeys[i]] ?: continue
-                val next = convert(pNodes[i], orig, state)
+                val next = convert(pNodes[i], orig, state, sharedMemo, depth + 1)
                 if (next !== orig) {
                     changedIdx = i
                     changedVal = next
@@ -3412,7 +3622,7 @@ public class SchemaValidator internal constructor(
             for (i in (changedIdx + 1) until pKeys.size) {
                 val k = pKeys[i]
                 val orig = out[k] ?: continue
-                val next = convert(pNodes[i], orig, state)
+                val next = convert(pNodes[i], orig, state, sharedMemo, depth + 1)
                 if (next !== orig) out[k] = next
             }
             return JsonObject(out)
@@ -3427,19 +3637,19 @@ public class SchemaValidator internal constructor(
                 val propNode = props[key]
                 if (propNode != null) {
                     matched = true
-                    next = convert(propNode, next, state)
+                    next = convert(propNode, next, state, sharedMemo, depth + 1)
                 }
             }
             if (patProps != null) {
                 for ((regex, ps) in patProps) {
                     if (regex.containsMatchIn(key)) {
                         matched = true
-                        next = convert(ps, next, state)
+                        next = convert(ps, next, state, sharedMemo, depth + 1)
                     }
                 }
             }
             if (!matched && addl != null) {
-                next = convert(addl, next, state)
+                next = convert(addl, next, state, sharedMemo, depth + 1)
             }
             if (out != null) {
                 out[key] = next
@@ -3461,7 +3671,10 @@ public class SchemaValidator internal constructor(
         value: JsonElement,
         initialNode: CompiledNode,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
+        if (depth > MAX_SCHEMA_DEPTH) return value
         var node = initialNode
         while (node.boolSchema == null && !node.hasSiblingKeywordsBesidesRef && (state == null || !node.refMayCycle)) {
             val r = node.ref ?: break
@@ -3477,32 +3690,34 @@ public class SchemaValidator internal constructor(
             val origRefVal = next
             val cutsBefore = state.cuts
             return try {
-                val res = coerceTypesRefAndBody(origRefVal, node, state)
+                val res = coerceTypesRefAndBody(origRefVal, node, state, sharedMemo, depth)
                 if (state.cuts == cutsBefore) state.storeCoerceRefSib(node, origRefVal, res)
                 res
             } finally {
                 state.leaveCoerce(node, origRefVal, CoercionState.STAGE_NODE)
             }
         }
-        return coerceTypesRefAndBody(next, node, state)
+        return coerceTypesRefAndBody(next, node, state, sharedMemo, depth)
     }
 
     private fun coerceTypesRefAndBody(
         initialNext: JsonElement,
         node: CompiledNode,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
         var next = initialNext
         val ref = node.ref
         if (ref != null) {
             val target = node.resolvedRef ?: resolveCompiledRef(ref) ?: return next
             next = if (state == null) {
-                coerceTypes(next, target, null)
+                coerceTypes(next, target, null, sharedMemo, depth + 1)
             } else {
                 val enterVal = next
                 if (!state.enterCoerce(node, enterVal, CoercionState.STAGE_REF)) return next
                 try {
-                    coerceTypes(next, target, state)
+                    coerceTypes(next, target, state, sharedMemo, depth + 1)
                 } finally {
                     state.leaveCoerce(node, enterVal, CoercionState.STAGE_REF)
                 }
@@ -3526,7 +3741,7 @@ public class SchemaValidator internal constructor(
                                     member
                                 }
                                 if (seenAllOf != null && !seenAllOf.add(dedupKey)) continue
-                                curNext = coerceTypes(curNext, member, state)
+                                curNext = coerceTypes(curNext, member, state, sharedMemo, depth + 1)
                             }
                             if (state.cuts == cutsBefore) state.storeCoerceAllOf(node, enterVal, curNext)
                             next = curNext
@@ -3536,11 +3751,11 @@ public class SchemaValidator internal constructor(
                     }
                 }
             } else {
-                for (member in allOf) next = coerceTypes(next, member, null)
+                for (member in allOf) next = coerceTypes(next, member, null, sharedMemo, depth + 1)
             }
         }
-        node.anyOf?.let { branches -> next = coerceUnion(node, next, branches, node.anyOfTagged, isOneOf = false, state = state) }
-        node.oneOf?.let { branches -> next = coerceUnion(node, next, branches, node.oneOfTagged, isOneOf = true, state = state) }
+        node.anyOf?.let { branches -> next = coerceUnion(node, next, branches, node.anyOfConstStrings, node.anyOfTagged, node.anyOfTypeBuckets, isOneOf = false, state = state, sharedMemo = sharedMemo, depth = depth + 1) }
+        node.oneOf?.let { branches -> next = coerceUnion(node, next, branches, node.oneOfConstStrings, node.oneOfTagged, node.oneOfTypeBuckets, isOneOf = true, state = state, sharedMemo = sharedMemo, depth = depth + 1) }
 
         val types = node.typeNames
         val matchesUnionMember = types.size > 1 && matchesTypeMask(next, node.typeMask, strictInteger = false)
@@ -3555,11 +3770,11 @@ public class SchemaValidator internal constructor(
         }
         val isObjSchema = (node.typeMask and TYPE_OBJECT) != 0 || (node.typeMask == 0 && node.declaresObjectMembers)
         if (isObjSchema && next is JsonObject) {
-            next = coerceObjectProperties(next, node, state)
+            next = coerceObjectProperties(next, node, state, sharedMemo, depth)
         }
         val isArrSchema = (node.typeMask and TYPE_ARRAY) != 0 || (node.typeMask == 0 && node.declaresArrayMembers)
         if (isArrSchema && next is JsonArray) {
-            next = coerceArrayItems(next, node, state)
+            next = coerceArrayItems(next, node, state, sharedMemo, depth)
         }
         return next
     }
@@ -3568,19 +3783,48 @@ public class SchemaValidator internal constructor(
         node: CompiledNode,
         value: JsonElement,
         branches: List<CompiledNode>,
+        constStrings: Set<String>?,
         tagged: TaggedUnionDispatch?,
+        typeBuckets: TypeBucketUnionDispatch?,
         isOneOf: Boolean,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonElement {
+        if (constStrings != null) {
+            if (value is JsonPrimitive && value.isString && value.content in constStrings) return value
+            val coerced = coercePrimitive(value, "string")
+            if (coerced is JsonPrimitive && coerced.isString && coerced.content in constStrings) {
+                if (!node.hasSiblingConstraintsBesidesUnion || passes(node, coerced, sharedMemo = sharedMemo)) {
+                    return coerced
+                }
+            }
+            return value
+        }
         if (state == null) {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = false)
             val searchBranches = taggedCandidates ?: branches
-            for (branch in searchBranches) {
-                if (passes(branch, value)) return value
+            val initialPassBranches = if (taggedCandidates == null && typeBuckets != null) {
+                typeBuckets.candidatesFor(value).asList()
+            } else {
+                searchBranches
+            }
+            for (branch in initialPassBranches) {
+                if (passes(branch, value, sharedMemo = sharedMemo)) return value
             }
             for (branch in searchBranches) {
-                val coerced = coerceTypes(value, branch, null)
-                if (passes(branch, coerced)) return coerced
+                val coerced = coerceTypes(value, branch, null, sharedMemo, depth + 1)
+                if (passes(branch, coerced, sharedMemo = sharedMemo)) {
+                    if (!isOneOf || branches.size <= 1) return coerced
+                    var matchCount = 0
+                    for (b in branches) {
+                        if (passes(b, coerced, sharedMemo = sharedMemo)) {
+                            matchCount++
+                            if (matchCount > 1) break
+                        }
+                    }
+                    if (matchCount == 1) return coerced
+                }
             }
             return value
         }
@@ -3591,17 +3835,36 @@ public class SchemaValidator internal constructor(
         return try {
             val taggedCandidates = selectTaggedCoercionCandidates(tagged, value, forConvert = false)
             val searchBranches = taggedCandidates ?: branches
-            for (branch in searchBranches) {
-                if (passes(branch, value)) {
+            val initialPassBranches = if (taggedCandidates == null && typeBuckets != null) {
+                typeBuckets.candidatesFor(value).asList()
+            } else {
+                searchBranches
+            }
+            for (branch in initialPassBranches) {
+                if (passes(branch, value, sharedMemo = sharedMemo)) {
                     if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, value)
                     return value
                 }
             }
             for (branch in searchBranches) {
-                val coerced = coerceTypes(value, branch, state)
-                if (passes(branch, coerced)) {
-                    if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, coerced)
-                    return coerced
+                val coerced = coerceTypes(value, branch, state, sharedMemo, depth + 1)
+                if (passes(branch, coerced, sharedMemo = sharedMemo)) {
+                    val uniqueOk = if (!isOneOf || branches.size <= 1) {
+                        true
+                    } else {
+                        var matchCount = 0
+                        for (b in branches) {
+                            if (passes(b, coerced, sharedMemo = sharedMemo)) {
+                                matchCount++
+                                if (matchCount > 1) break
+                            }
+                        }
+                        matchCount == 1
+                    }
+                    if (uniqueOk) {
+                        if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, coerced)
+                        return coerced
+                    }
                 }
             }
             if (state.cuts == cutsBefore) state.storeCoerceUnion(node, isOneOf, value, value)
@@ -3615,6 +3878,8 @@ public class SchemaValidator internal constructor(
         value: JsonObject,
         node: CompiledNode,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonObject {
         val props = node.properties
         val patProps = node.patternProperties
@@ -3627,6 +3892,34 @@ public class SchemaValidator internal constructor(
         }
         val cutsBefore = state?.cuts ?: 0
         try {
+            val pKeys = node.propKeys
+            val pNodes = node.propNodes
+            if (pKeys != null && pNodes != null && patProps == null && addl == null &&
+                (pKeys.size <= 16 || pKeys.size <= value.size * 2)
+            ) {
+                var changedIdx = -1
+                var changedVal: JsonElement? = null
+                for (i in pKeys.indices) {
+                    val orig = value[pKeys[i]] ?: continue
+                    val next = coerceTypes(orig, pNodes[i], state, sharedMemo, depth + 1)
+                    if (next !== orig) {
+                        changedIdx = i
+                        changedVal = next
+                        break
+                    }
+                }
+                if (changedIdx < 0) return value
+                val out = LinkedHashMap<String, JsonElement>(value.size * 2)
+                out.putAll(value)
+                out[pKeys[changedIdx]] = changedVal!!
+                for (i in (changedIdx + 1) until pKeys.size) {
+                    val k = pKeys[i]
+                    val orig = out[k] ?: continue
+                    val next = coerceTypes(orig, pNodes[i], state, sharedMemo, depth + 1)
+                    if (next !== orig) out[k] = next
+                }
+                return JsonObject(out)
+            }
             var out: LinkedHashMap<String, JsonElement>? = null
             var idx = 0
             for ((key, v) in value) {
@@ -3636,19 +3929,19 @@ public class SchemaValidator internal constructor(
                     val propNode = props[key]
                     if (propNode != null) {
                         matched = true
-                        next = coerceTypes(next, propNode, state)
+                        next = coerceTypes(next, propNode, state, sharedMemo, depth + 1)
                     }
                 }
                 if (patProps != null) {
                     for ((regex, ps) in patProps) {
                         if (regex.containsMatchIn(key)) {
                             matched = true
-                            next = coerceTypes(next, ps, state)
+                            next = coerceTypes(next, ps, state, sharedMemo, depth + 1)
                         }
                     }
                 }
                 if (!matched && addl != null) {
-                    next = coerceTypes(next, addl, state)
+                    next = coerceTypes(next, addl, state, sharedMemo, depth + 1)
                 }
                 if (out != null) {
                     out[key] = next
@@ -3670,12 +3963,14 @@ public class SchemaValidator internal constructor(
         value: JsonArray,
         node: CompiledNode,
         state: CoercionState?,
+        sharedMemo: CheckMemo? = null,
+        depth: Int = 0,
     ): JsonArray {
         var out: ArrayList<JsonElement>? = null
         for (idx in value.indices) {
             val item = value[idx]
             val itemNode = itemNodeAt(node, idx)
-            val next = if (itemNode != null) coerceTypes(item, itemNode, state) else item
+            val next = if (itemNode != null) coerceTypes(item, itemNode, state, sharedMemo, depth + 1) else item
             if (out != null) {
                 out.add(next)
             } else if (next !== item) {
@@ -3963,7 +4258,7 @@ private fun extractConstStringUnion(branches: List<CompiledNode>, exactOnce: Boo
     val counts = HashMap<String, Int>(branches.size * 2)
     for (b in branches) {
         if (b.boolSchema != null || b.ref != null || !b.hasConst || b.enumValues != null ||
-            b.minLength != null || b.maxLength != null || b.patternRegex != null || b.formatChecker != null ||
+            b.minLength != null || b.maxLength != null || b.patternCompiled != null || b.formatChecker != null ||
             b.hasNumericBounds || b.hasArrayConstraints || b.hasObjectConstraints || b.hasCombinators
         ) {
             return null

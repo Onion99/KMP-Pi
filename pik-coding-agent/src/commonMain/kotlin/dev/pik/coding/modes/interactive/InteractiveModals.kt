@@ -2108,9 +2108,9 @@ public class CapabilitiesModal(
             "2" -> { switchTab(CapabilitiesTab.SKILLS); return }
             "3" -> { switchTab(CapabilitiesTab.MCP); return }
             "4" -> { switchTab(CapabilitiesTab.PROMPTS_CONTEXT); return }
-            "e", "E" -> { onEditGlobalMcp(); return }
-            "r", "R" -> { onReload(); return }
-            "c", "C" -> {
+            "e", "shift+e", "E" -> { onEditGlobalMcp(); return }
+            "r", "shift+r", "R" -> { onReload(); return }
+            "c", "shift+c", "C" -> {
                 val rows = rowsForTab(activeTab)
                 val path = rows.getOrNull(selectedIndex)?.copyPath ?: this.data.globalMcpPath
                 onCopyPath(path)
@@ -2118,8 +2118,8 @@ public class CapabilitiesModal(
             }
             "up", "k" -> { moveSelection(-1); return }
             "down", "j" -> { moveSelection(1); return }
-            "pageUp" -> { moveSelection(-effectiveMaxVisible().coerceAtLeast(3)); return }
-            "pageDown" -> { moveSelection(effectiveMaxVisible().coerceAtLeast(3)); return }
+            "pageup", "pageUp" -> { moveSelection(-effectiveMaxVisible().coerceAtLeast(3)); return }
+            "pagedown", "pageDown" -> { moveSelection(effectiveMaxVisible().coerceAtLeast(3)); return }
             "enter" -> {
                 val row = rowsForTab(activeTab).getOrNull(selectedIndex)
                 row?.action?.let(onAction)
@@ -2130,6 +2130,10 @@ public class CapabilitiesModal(
             moveSelection(-1)
         } else if ("tui.select.down" in actions) {
             moveSelection(1)
+        } else if ("tui.select.pageUp" in actions) {
+            moveSelection(-effectiveMaxVisible().coerceAtLeast(3))
+        } else if ("tui.select.pageDown" in actions) {
+            moveSelection(effectiveMaxVisible().coerceAtLeast(3))
         } else if ("tui.select.confirm" in actions) {
             rowsForTab(activeTab).getOrNull(selectedIndex)?.action?.let(onAction)
         }

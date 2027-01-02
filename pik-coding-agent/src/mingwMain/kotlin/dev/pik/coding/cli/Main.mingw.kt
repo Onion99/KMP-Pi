@@ -136,6 +136,9 @@ internal object MingwCliHost : CliHost {
         readBoundedNativeStdinText(maxBytes, ::readWin32StdinChunk)
     }
 
+    override fun registerShutdownHook(onShutdown: suspend () -> Unit): () -> Unit =
+        NativeShutdownRegistry.register(onShutdown)
+
     internal suspend fun readSecretLine(prompt: String): String? = withContext(Dispatchers.IO) {
         writeStderr(prompt)
         val hIn = GetStdHandle(STD_INPUT_HANDLE)

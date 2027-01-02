@@ -33,8 +33,12 @@ public actual fun currentTimeMillis(): Long = System.currentTimeMillis()
 public actual fun getEnv(name: String): String? = System.getenv(name)
 
 public actual fun createDefaultHttpClient(): HttpClient = HttpClient(OkHttp) {
+    followRedirects = false
     engine {
         config {
+            followRedirects(false)
+            followSslRedirects(false)
+            connectTimeout(30_000L, TimeUnit.MILLISECONDS)
             // Allow long-lived SSE streams; callers enforce deadlines via coroutines.
             readTimeout(0L, TimeUnit.MILLISECONDS)
             callTimeout(0L, TimeUnit.MILLISECONDS)

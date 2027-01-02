@@ -120,6 +120,13 @@ public object LoopPlanValidator {
             issues = issues,
         )
         validateSemanticReferences(symbols, issues)
+        if (LoopLegacyMigration.isStaleBuiltInRingPlanName(plan.id, plan.name, symbols.usedRoleIds)) {
+            issues += warning(
+                "STALE_PRESET_PLAN_NAME",
+                "plan.name",
+                "Plan '${plan.id}' still carries stale built-in preset name '${plan.name}'; press F or save to sync plan metadata",
+            )
+        }
 
         return LoopValidationResult(issues)
     }
@@ -150,6 +157,7 @@ public object LoopPlanValidator {
     private class PlanSymbolTable(initialBlackboardKeys: Set<String>) {
         val allStepIds = HashSet<String>()
         val orderedStepIds = ArrayList<String>()
+        val usedRoleIds = LinkedHashSet<String>()
         val publishedMailboxes = HashSet<String>()
         val closedMailboxes = HashSet<String>()
         val writtenSlots = HashSet<String>(initialBlackboardKeys)
@@ -266,6 +274,7 @@ public object LoopPlanValidator {
             is LoopNode.Step -> {
                 symbols.allStepIds += node.id
                 symbols.orderedStepIds += node.id
+                if (node.roleId.isNotBlank()) symbols.usedRoleIds += node.roleId
                 node.publishToMailbox?.trim()?.takeIf { it.isNotEmpty() }?.let { symbols.publishedMailboxes += it }
                 node.consumeMailbox?.trim()?.takeIf { it.isNotEmpty() }?.let { ch ->
                     symbols.consumeMailboxRefs += ConsumeMailboxRef(
@@ -293,6 +302,12 @@ public object LoopPlanValidator {
                             "DUPLICATE_STEP_ROLE_PROMPT",
                             "$path.promptTemplate",
                             "Step '${node.id}' repeats role '${role.id}' systemPrompt verbatim; leave step task blank to inherit without duplicate prompt tokens",
+                        )
+                    } else if (stepTrim.isNotEmpty() && roleTrim.isNotEmpty() && LoopLegacyMigration.isLegacyBoilerplateStepPrompt(role.id, stepTrim)) {
+                        issues += warning(
+                            "LEGACY_BOILERPLATE_STEP_PROMPT",
+                            "$path.promptTemplate",
+                            "Step '${node.id}' uses legacy boilerplate prompt that conflicts with role '${role.id}' systemPrompt; clear step task or press F to inherit cleanly",
                         )
                     }
                 }

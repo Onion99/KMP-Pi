@@ -130,7 +130,15 @@ public class VirtualTerminal(
     }
 
     override fun write(data: String) {
+        if (!isTty && _writes.size >= MAX_NON_TTY_VIRTUAL_WRITES) {
+            // Prevent unbounded memory growth when used as a non-TTY/mobile/headless fallback.
+            _writes.subList(0, MAX_NON_TTY_VIRTUAL_WRITES / 2).clear()
+        }
         _writes += data
+    }
+
+    private companion object {
+        const val MAX_NON_TTY_VIRTUAL_WRITES: Int = 256
     }
 
     public fun sendInput(data: String) {

@@ -132,11 +132,7 @@ public class AnthropicMessagesApi(
         executeSsePost(httpClient, url, payload, headers, model, options) { sse ->
             val data = sse.data.trim()
             if (data.isEmpty()) return@executeSsePost
-            val obj = try {
-                PikAiJson.parseToJsonElement(data).jsonObject
-            } catch (_: Exception) {
-                return@executeSsePost
-            }
+            val obj = parseSseJsonObjectOrNull(data) ?: return@executeSsePost
             val eventType = obj["type"]?.jsonPrimitive?.contentOrNull ?: sse.event ?: return@executeSsePost
 
             when (eventType) {

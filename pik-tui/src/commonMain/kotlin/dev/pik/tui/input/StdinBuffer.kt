@@ -14,6 +14,7 @@ public class StdinBuffer(
     private val buffer = StringBuilder()
     private var readPos = 0
     private var inPaste = false
+    private var pasteOverflowDiscard = false
     private val pasteBuffer = StringBuilder()
 
     public val isInPaste: Boolean get() = inPaste
@@ -93,6 +94,7 @@ public class StdinBuffer(
         readPos = 0
         pasteBuffer.clear()
         inPaste = false
+        pasteOverflowDiscard = false
     }
 
     private fun drainComplete() {
@@ -104,27 +106,40 @@ public class StdinBuffer(
                     // Escape hatch: unclosed bracketed paste must never swallow Ctrl+C or wedge terminal input.
                     pasteBuffer.clear()
                     inPaste = false
+                    pasteOverflowDiscard = false
                     consume(ctrlCIdx - readPos + 1)
                     onData("\u0003")
                     continue
                 }
                 if (endIdx >= 0) {
-                    val tailRoom = (maxPasteChars - pasteBuffer.length).coerceAtLeast(0)
-                    val appendLen = minOf(endIdx - readPos, tailRoom)
-                    if (appendLen > 0) {
-                        pasteBuffer.append(buffer, readPos, readPos + appendLen)
+                    val alreadyEmitted = pasteOverflowDiscard
+                    if (!alreadyEmitted) {
+                        val tailRoom = (maxPasteChars - pasteBuffer.length).coerceAtLeast(0)
+                        val appendLen = minOf(endIdx - readPos, tailRoom)
+                        if (appendLen > 0) {
+                            pasteBuffer.append(buffer, readPos, readPos + appendLen)
+                        }
                     }
                     consume((endIdx - readPos) + BRACKETED_PASTE_END.length)
-                    val pasted = pasteBuffer.toString()
+                    val pasted = if (!alreadyEmitted) pasteBuffer.toString() else null
                     pasteBuffer.clear()
                     inPaste = false
-                    onPaste(pasted)
+                    pasteOverflowDiscard = false
+                    if (pasted != null) {
+                        onPaste(pasted)
+                    }
                     continue
                 }
                 val keepTail = BRACKETED_PASTE_END.length - 1
                 val rem = remaining()
                 if (rem > keepTail) {
                     val safeLen = rem - keepTail
+                    if (pasteOverflowDiscard) {
+                        // Silently discard overflowed paste body until BRACKETED_PASTE_END arrives
+                        // so embedded CR/LF/commands can NEVER jailbreak into live keystrokes.
+                        consume(safeLen)
+                        continue
+                    }
                     val room = maxPasteChars - pasteBuffer.length
                     if (safeLen > room) {
                         if (room > 0) {
@@ -133,7 +148,7 @@ public class StdinBuffer(
                         consume(safeLen)
                         val pasted = pasteBuffer.toString()
                         pasteBuffer.clear()
-                        inPaste = false
+                        pasteOverflowDiscard = true
                         onPaste(pasted)
                         continue
                     }
@@ -146,6 +161,7 @@ public class StdinBuffer(
             if (startsWithAt(BRACKETED_PASTE_START)) {
                 consume(BRACKETED_PASTE_START.length)
                 inPaste = true
+                pasteOverflowDiscard = false
                 pasteBuffer.clear()
                 continue
             }

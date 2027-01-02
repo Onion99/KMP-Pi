@@ -587,6 +587,27 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         maxSpillBytes = maxSpillBytes,
     )
 
+    override suspend fun executeDirect(
+        binary: String,
+        args: List<String>,
+        cwd: String,
+        timeoutMs: Long?,
+    ): ProcessResult {
+        require(binary.isNotBlank() && '\u0000' !in binary && '\n' !in binary && '\r' !in binary) {
+            "Invalid executable name for executeDirect"
+        }
+        for (a in args) require('\u0000' !in a) { "NUL byte not permitted in executeDirect arguments" }
+        return runLinuxProcessArgs(
+            execArgs = buildList(args.size + 1) { add(binary); addAll(args) },
+            cwd = cwd,
+            timeoutMs = timeoutMs,
+            maxTailBytes = null,
+            createSpillFile = null,
+            onOutputChunk = {},
+            maxSpillBytes = DEFAULT_MAX_SPILL_BYTES,
+        )
+    }
+
     private suspend fun runLinuxProcess(
         command: String,
         cwd: String,
@@ -594,6 +615,24 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         maxTailBytes: Int?,
         createSpillFile: (() -> String)?,
         shell: ShellKind,
+        onOutputChunk: suspend (String) -> Unit,
+        maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
+    ): ProcessResult = runLinuxProcessArgs(
+        execArgs = resolveLinuxShellArgs(command, shell),
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        onOutputChunk = onOutputChunk,
+        maxSpillBytes = maxSpillBytes,
+    )
+
+    private suspend fun runLinuxProcessArgs(
+        execArgs: List<String>,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int?,
+        createSpillFile: (() -> String)?,
         onOutputChunk: suspend (String) -> Unit,
         maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
     ): ProcessResult = withContext(Dispatchers.IO) {
@@ -610,7 +649,7 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
             val writeFdFlags = fcntl(writeFd, F_GETFD, 0)
             if (writeFdFlags >= 0) fcntl(writeFd, F_SETFD, writeFdFlags or FD_CLOEXEC)
 
-            val shellArgs = resolveLinuxShellArgs(command, shell)
+            val shellArgs = execArgs
             val cmd = shellArgs[0]
             val resolvedExec = resolveLinuxExecPathBeforeFork(cmd)
             if (resolvedExec == null) {

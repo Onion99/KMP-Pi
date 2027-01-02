@@ -72,6 +72,12 @@ public class LoopNodeEditorModal(
         BLACKBOARD_EQUALS("blackboard_equals"),
         COMMAND_EXIT_ZERO("command_exit_zero"),
         NEVER("never"),
+        COMPOSITE_PRESERVED("composite (preserved)"),
+    }
+
+    private val preservedCompositeStop: StopCondition? = when (val s = (initialNode as? LoopNode.Repeat)?.stopWhen) {
+        is StopCondition.AllOf, is StopCondition.AnyOf, is StopCondition.Not -> s
+        else -> null
     }
 
     private enum class TriggerKind(val label: String) {
@@ -89,6 +95,7 @@ public class LoopNodeEditorModal(
         is StopCondition.VerdictIn -> StopKind.VERDICT_IN
         is StopCondition.BlackboardEquals -> StopKind.BLACKBOARD_EQUALS
         is StopCondition.CommandExitZero -> StopKind.COMMAND_EXIT_ZERO
+        is StopCondition.AllOf, is StopCondition.AnyOf, is StopCondition.Not -> StopKind.COMPOSITE_PRESERVED
         else -> StopKind.NEVER
     }
     private val repeatStopArg1Buf = SingleLineTextBuffer(
@@ -286,8 +293,12 @@ public class LoopNodeEditorModal(
             0 -> idBuf.handleEditInput(data, keybindings)
             1 -> repeatMaxIterBuf.handleEditInput(data, keybindings)
             2 -> if (parsed == "left" || parsed == "right" || parsed == "space") {
-                val kinds = StopKind.entries
-                val idx = kinds.indexOf(repeatStopKind)
+                val kinds = if (preservedCompositeStop != null) {
+                    StopKind.entries
+                } else {
+                    StopKind.entries.filter { it != StopKind.COMPOSITE_PRESERVED }
+                }
+                val idx = kinds.indexOf(repeatStopKind).coerceAtLeast(0)
                 val delta = if (parsed == "left") -1 else 1
                 repeatStopKind = kinds[(idx + delta + kinds.size) % kinds.size]
             }
@@ -447,12 +458,20 @@ public class LoopNodeEditorModal(
             is LoopNode.Step -> {
                 val cmd = stepVerifierCmdBuf.value.trim().takeIf { it.isNotEmpty() }
                 val verdicts = splitCsv(stepVerifierVerdictsBuf.value)
+                val preservedReuse = (initialNode.sessionPolicy as? SessionPolicy.ReuseRole) ?: SessionPolicy.ReuseRole()
+                val preservedVerifier = initialNode.verifier
                 initialNode.copy(
                     id = cleanId,
                     roleId = stepRoleId,
                     promptTemplate = stepFullPrompt.trim(),
-                    sessionPolicy = if (stepReuseRole) SessionPolicy.ReuseRole() else SessionPolicy.Fresh,
-                    verifier = cmd?.let { StepVerifierSpec(command = it, runOnlyOnVerdicts = verdicts) },
+                    sessionPolicy = if (stepReuseRole) preservedReuse else SessionPolicy.Fresh,
+                    verifier = cmd?.let {
+                        if (preservedVerifier != null) {
+                            preservedVerifier.copy(command = it, runOnlyOnVerdicts = verdicts)
+                        } else {
+                            StepVerifierSpec(command = it, runOnlyOnVerdicts = verdicts)
+                        }
+                    },
                     readSlots = splitCsv(stepReadSlotsBuf.value),
                     writeSlot = stepWriteSlotBuf.value.trim().takeIf { it.isNotEmpty() },
                     consumeMailbox = stepConsumeMbBuf.value.trim().takeIf { it.isNotEmpty() },
@@ -468,6 +487,7 @@ public class LoopNodeEditorModal(
                     activeIdx = 1
                     return
                 }
+                val prevStop = initialNode.stopWhen
                 val stopWhen: StopCondition = when (repeatStopKind) {
                     StopKind.VERDICT_EQUALS -> StopCondition.VerdictEquals(
                         verdict = repeatStopArg1Buf.value.trim().ifEmpty { "DONE" },
@@ -481,11 +501,18 @@ public class LoopNodeEditorModal(
                         key = repeatStopArg1Buf.value.trim().ifEmpty { "status" },
                         expected = repeatStopArg2Buf.value.trim().ifEmpty { "done" },
                     )
-                    StopKind.COMMAND_EXIT_ZERO -> StopCondition.CommandExitZero(
-                        command = repeatStopArg1Buf.value.trim().ifEmpty { "echo ok" },
-                    )
+                    StopKind.COMMAND_EXIT_ZERO -> {
+                        val cmdText = repeatStopArg1Buf.value.trim().ifEmpty { "echo ok" }
+                        if (prevStop is StopCondition.CommandExitZero) {
+                            prevStop.copy(command = cmdText)
+                        } else {
+                            StopCondition.CommandExitZero(command = cmdText)
+                        }
+                    }
+                    StopKind.COMPOSITE_PRESERVED -> preservedCompositeStop ?: prevStop
                     StopKind.NEVER -> StopCondition.Never
                 }
+                val prevTrigger = initialNode.trigger
                 val trigger: TriggerPolicy = when (repeatTriggerKind) {
                     TriggerKind.IMMEDIATE -> TriggerPolicy.Immediate
                     TriggerKind.COOLDOWN -> TriggerPolicy.Cooldown(
@@ -494,9 +521,14 @@ public class LoopNodeEditorModal(
                     TriggerKind.INTERVAL -> TriggerPolicy.Interval(
                         intervalMs = (repeatTriggerArgBuf.value.trim().toLongOrNull() ?: 10_000L).coerceAtLeast(100L),
                     )
-                    TriggerKind.ON_MAILBOX -> TriggerPolicy.OnMailbox(
-                        channel = repeatTriggerArgBuf.value.trim().ifEmpty { "default" },
-                    )
+                    TriggerKind.ON_MAILBOX -> {
+                        val ch = repeatTriggerArgBuf.value.trim().ifEmpty { "default" }
+                        if (prevTrigger is TriggerPolicy.OnMailbox) {
+                            prevTrigger.copy(channel = ch)
+                        } else {
+                            TriggerPolicy.OnMailbox(channel = ch)
+                        }
+                    }
                 }
                 val baseGuard = initialNode.guardrails ?: LoopGuardrails()
                 initialNode.copy(
@@ -623,7 +655,7 @@ public class LoopNodeEditorModal(
                     StopKind.VERDICT_IN -> S.nodeRepeatTargetVerdicts
                     StopKind.BLACKBOARD_EQUALS -> "Blackboard Key"
                     StopKind.COMMAND_EXIT_ZERO -> S.nodeRepeatCheckCommand
-                    StopKind.NEVER -> S.nodeRepeatNoArgs
+                    StopKind.NEVER, StopKind.COMPOSITE_PRESERVED -> S.nodeRepeatNoArgs
                 }
                 val arg2Label = when (repeatStopKind) {
                     StopKind.VERDICT_EQUALS, StopKind.VERDICT_IN -> S.nodeRepeatSourceStep

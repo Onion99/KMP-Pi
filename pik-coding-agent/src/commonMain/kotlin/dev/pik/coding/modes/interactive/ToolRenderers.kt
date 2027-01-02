@@ -219,6 +219,7 @@ public object ToolRenderers {
         details: JsonElement?,
         expanded: Boolean,
         state: ToolBoxState = ToolBoxState.SUCCESS,
+        knownNewlineCount: Int = -1,
     ): String? {
         val detailsObj = details as? JsonObject
         if (state == ToolBoxState.ERROR) {
@@ -231,7 +232,13 @@ public object ToolRenderers {
             "read" -> renderReadBody(args, outputText, expanded)
             "edit" -> renderEditBody(outputText, detailsObj, expanded)
             "write" -> renderWriteBody(args, outputText, expanded)
-            "bash", "powershell" -> renderShellBody(outputText, detailsObj, expanded, isPending = state == ToolBoxState.PENDING)
+            "bash", "powershell" -> renderShellBody(
+                outputText,
+                detailsObj,
+                expanded,
+                isPending = state == ToolBoxState.PENDING,
+                knownNewlineCount = knownNewlineCount,
+            )
             "grep" -> renderGrepBody(outputText, expanded)
             "find" -> renderFindBody(outputText, expanded)
             "ls" -> renderLsBody(outputText, expanded)
@@ -321,6 +328,7 @@ public object ToolRenderers {
         details: JsonObject?,
         expanded: Boolean,
         isPending: Boolean = false,
+        knownNewlineCount: Int = -1,
     ): String {
         var end = outputText.length
         while (end > 0 && outputText[end - 1].isWhitespace()) end--
@@ -328,7 +336,16 @@ public object ToolRenderers {
             stripCr(outputText.substring(0, end))
         } else {
             val maxShow = if (expanded) 60 else 12
-            val (tailLines, totalLines) = collectTailLines(outputText, end, maxShow = maxShow)
+            val knownTotalLinesAtEnd = if (knownNewlineCount >= 0) {
+                var trailingNls = 0
+                for (k in end until outputText.length) {
+                    if (outputText[k] == '\n') trailingNls++
+                }
+                (knownNewlineCount - trailingNls + 1).coerceAtLeast(1)
+            } else {
+                -1
+            }
+            val (tailLines, totalLines) = collectTailLines(outputText, end, maxShow = maxShow, knownTotalLines = knownTotalLinesAtEnd)
             if (totalLines <= maxShow) {
                 tailLines.joinToString("\n")
             } else {
@@ -1103,7 +1120,12 @@ public object ToolRenderers {
         return out to total
     }
 
-    private fun collectTailLines(text: String, endExclusive: Int, maxShow: Int): Pair<List<String>, Int> {
+    private fun collectTailLines(
+        text: String,
+        endExclusive: Int,
+        maxShow: Int,
+        knownTotalLines: Int = -1,
+    ): Pair<List<String>, Int> {
         if (endExclusive <= 0) return listOf("") to 1
         var linesFound = 0
         var sliceStart = endExclusive
@@ -1127,15 +1149,20 @@ public object ToolRenderers {
                 break
             }
         }
-        var totalLines = linesFound
-        if (sliceStart > 0) {
-            val limit = sliceStart - 1
-            var nl = text.indexOf('\n', 0)
-            while (nl in 0 until limit) {
-                totalLines++
-                nl = text.indexOf('\n', nl + 1)
+        val totalLines: Int = if (knownTotalLines > 0) {
+            knownTotalLines
+        } else {
+            var count = linesFound
+            if (sliceStart > 0) {
+                val limit = sliceStart - 1
+                var nl = text.indexOf('\n', 0)
+                while (nl in 0 until limit) {
+                    count++
+                    nl = text.indexOf('\n', nl + 1)
+                }
+                count++ // line ending at sliceStart - 1
             }
-            totalLines++ // line ending at sliceStart - 1
+            count
         }
         val tail = ArrayList<String>(maxShow)
         var pos = sliceStart

@@ -64,8 +64,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
+import okhttp3.ConnectionPool
 import java.io.FileInputStream
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 /**
  * Official Google GenAI Java SDK (`com.google.genai:google-genai`) streaming adapter.
@@ -77,6 +79,7 @@ public class GoogleGenAiSdkApi(
 ) : ApiStreamProvider {
     private val isVertex: Boolean = api == KnownApi.GOOGLE_VERTEX
     private val googleToolSchemaCache: IdentityCache<JsonObject, Any> = IdentityCache(256)
+    private val sharedConnectionPool: ConnectionPool = ConnectionPool(16, 5, TimeUnit.MINUTES)
     internal val clientPool: SdkClientPool<GoogleClientKey, Client> =
         SdkClientPool(maxEntries = 16) { it.close() }
 
@@ -428,10 +431,13 @@ public class GoogleGenAiSdkApi(
 
         return clientPool.acquire(key) {
             val httpBuilder = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(java.time.Duration.ZERO)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(java.time.Duration.ofSeconds(30))
                 .readTimeout(java.time.Duration.ZERO)
                 .writeTimeout(java.time.Duration.ZERO)
                 .callTimeout(java.time.Duration.ZERO)
+                .connectionPool(sharedConnectionPool)
                 .addInterceptor(okHttpCancellationInterceptor)
             buildEnvProxySelector()?.let { httpBuilder.proxySelector(it) }
             val cancelableHttpClient = httpBuilder.build()

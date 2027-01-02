@@ -112,7 +112,7 @@ private class SseHeaderTimeoutState {
     var headerTimedOut: Boolean = false
 }
 
-private fun isSafeProviderHeaderToken(name: String): Boolean {
+internal fun isSafeProviderHeaderToken(name: String): Boolean {
     if (name.isEmpty()) return false
     for (i in 0 until name.length) {
         val c = name[i]
@@ -121,7 +121,7 @@ private fun isSafeProviderHeaderToken(name: String): Boolean {
     return true
 }
 
-private fun isSafeProviderHeaderValue(value: String): Boolean {
+internal fun isSafeProviderHeaderValue(value: String): Boolean {
     for (i in 0 until value.length) {
         val c = value[i]
         if (c == '\r' || c == '\n' || c == '\u0000') return false
@@ -460,5 +460,14 @@ public class FauxProvider(
         )
         stream.send(AssistantMessageEvent.Done(doneMsg.stopReason, doneMsg))
         stream.end(doneMsg)
+    }
+}
+
+internal fun parseSseJsonObjectOrNull(data: String, maxDepth: Int = 128): JsonObject? {
+    return try {
+        dev.pik.ai.util.checkJsonNestingDepth(data, maxDepth)
+        PikAiJson.parseToJsonElement(data) as? JsonObject
+    } catch (_: Exception) {
+        null
     }
 }

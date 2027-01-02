@@ -2,6 +2,7 @@
 
 package dev.pik.coding.platform
 
+import dev.pik.ai.util.createPikLock
 import dev.pik.ai.util.currentTimeMillis
 import dev.pik.coding.resources.detectImageMimeTypeFromBytes
 import kotlinx.cinterop.ByteVar
@@ -35,6 +36,7 @@ import platform.posix.fwrite
 import platform.posix.memcpy
 import platform.windows.AssignProcessToJobObject
 import platform.windows.CF_UNICODETEXT
+import platform.windows.CREATE_NEW
 import platform.windows.CREATE_NO_WINDOW
 import platform.windows.CREATE_SUSPENDED
 import platform.windows.CloseClipboard
@@ -96,12 +98,14 @@ import platform.windows.STARTUPINFOW
 import platform.windows.SetClipboardData
 import platform.windows.SetHandleInformation
 import platform.windows.SetInformationJobObject
+import platform.windows.Sleep
 import platform.windows.TerminateJobObject
 import platform.windows.TerminateProcess
 import platform.windows.WAIT_OBJECT_0
 import platform.windows.WIN32_FILE_ATTRIBUTE_DATA
 import platform.windows.WIN32_FIND_DATAW
 import platform.windows.WaitForSingleObject
+import platform.windows.WriteFile
 
 private const val WINDOWS_EPOCH_DIFF_100NS: ULong = 116_444_736_000_000_000UL
 
@@ -242,25 +246,58 @@ internal actual fun nativeListDirWithMetadata(path: String): List<DirEntryMeta> 
 internal actual fun nativeListDir(path: String): List<DirEntry> =
     nativeListDirWithMetadata(path).map { DirEntry(name = it.name, path = it.path, isDirectory = it.isDirectory) }
 
-internal actual fun nativeRename(from: String, to: String): Boolean =
-    MoveFileExW(from, to, (MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH).convert()) != 0
+private val win32SpawnHandleLock = createPikLock()
+
+internal actual fun nativeRename(from: String, to: String): Boolean {
+    val flags = (MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH).convert<UInt>()
+    for (attempt in 0 until 4) {
+        if (MoveFileExW(from, to, flags) != 0) return true
+        if (attempt + 1 < 4) Sleep((25 * (attempt + 1)).toUInt())
+    }
+    return false
+}
 
 internal actual fun nativeRemove(path: String): Boolean =
     DeleteFileW(path) != 0 || RemoveDirectoryW(path) != 0
 
 internal actual fun nativeWritePrivateBytes(path: String, bytes: ByteArray) {
-    val fp = nativeOpenFile(path, "wb") ?: throw IllegalStateException("Cannot write private file: $path")
+    val handle = CreateFileW(
+        lpFileName = path,
+        dwDesiredAccess = 0x40000000u, // GENERIC_WRITE
+        dwShareMode = 0u,
+        lpSecurityAttributes = null,
+        dwCreationDisposition = CREATE_NEW.convert(),
+        dwFlagsAndAttributes = 0x80u, // FILE_ATTRIBUTE_NORMAL
+        hTemplateFile = null,
+    )
+    if (handle == null || handle == INVALID_HANDLE_VALUE) {
+        throw IllegalStateException("Cannot securely create private file: $path")
+    }
     try {
         if (bytes.isNotEmpty()) {
-            bytes.usePinned { pinned ->
-                val written = fwrite(pinned.addressOf(0), 1u, bytes.size.convert(), fp).toInt()
-                if (written != bytes.size) {
-                    throw IllegalStateException("Incomplete write to private file: $path")
+            memScoped {
+                val written = alloc<DWORDVar>()
+                var offset = 0
+                bytes.usePinned { pinned ->
+                    while (offset < bytes.size) {
+                        val ok = WriteFile(
+                            handle,
+                            pinned.addressOf(offset),
+                            (bytes.size - offset).toUInt(),
+                            written.ptr,
+                            null,
+                        ) != 0
+                        val n = written.value.toInt()
+                        if (!ok || n <= 0) {
+                            throw IllegalStateException("Incomplete write to private file: $path")
+                        }
+                        offset += n
+                    }
                 }
             }
         }
     } finally {
-        check(fclose(fp) == 0) { "Failed to flush file: $path" }
+        CloseHandle(handle)
     }
 }
 
@@ -600,6 +637,34 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         maxSpillBytes = maxSpillBytes,
     )
 
+    override suspend fun executeDirect(
+        binary: String,
+        args: List<String>,
+        cwd: String,
+        timeoutMs: Long?,
+    ): ProcessResult {
+        require(binary.isNotBlank() && '\u0000' !in binary && '\n' !in binary && '\r' !in binary) {
+            "Invalid executable name for executeDirect"
+        }
+        val cmdLine = buildString {
+            append(quoteWin32Arg(binary))
+            for (arg in args) {
+                require('\u0000' !in arg) { "NUL byte not permitted in executeDirect arguments" }
+                append(' ')
+                append(quoteWin32Arg(arg))
+            }
+        }
+        return runWin32CommandLine(
+            cmdLine = cmdLine,
+            cwd = cwd,
+            timeoutMs = timeoutMs,
+            maxTailBytes = null,
+            createSpillFile = null,
+            onOutputChunk = {},
+            maxSpillBytes = DEFAULT_MAX_SPILL_BYTES,
+        )
+    }
+
     private suspend fun runWin32Process(
         command: String,
         cwd: String,
@@ -609,58 +674,83 @@ internal actual fun createNativeProcessExecutor(): ProcessExecutor = object : Pr
         shell: ShellKind,
         onOutputChunk: suspend (String) -> Unit,
         maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
+    ): ProcessResult = runWin32CommandLine(
+        cmdLine = resolveWin32ShellCommandLine(command, shell),
+        cwd = cwd,
+        timeoutMs = timeoutMs,
+        maxTailBytes = maxTailBytes,
+        createSpillFile = createSpillFile,
+        onOutputChunk = onOutputChunk,
+        maxSpillBytes = maxSpillBytes,
+    )
+
+    private suspend fun runWin32CommandLine(
+        cmdLine: String,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int?,
+        createSpillFile: (() -> String)?,
+        onOutputChunk: suspend (String) -> Unit,
+        maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
     ): ProcessResult = withContext(Dispatchers.IO) {
         memScoped {
-            val sa = alloc<SECURITY_ATTRIBUTES>().apply {
-                nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
-                bInheritHandle = 1
-                lpSecurityDescriptor = null
-            }
             val readPipe = alloc<HANDLEVar>()
-            val writePipe = alloc<HANDLEVar>()
-            if (CreatePipe(readPipe.ptr, writePipe.ptr, sa.ptr, 0u) == 0) {
+            val pi = alloc<PROCESS_INFORMATION>()
+            val launchState = win32SpawnHandleLock.withLock {
+                val sa = alloc<SECURITY_ATTRIBUTES>().apply {
+                    nLength = sizeOf<SECURITY_ATTRIBUTES>().convert()
+                    bInheritHandle = 1
+                    lpSecurityDescriptor = null
+                }
+                val writePipe = alloc<HANDLEVar>()
+                if (CreatePipe(readPipe.ptr, writePipe.ptr, sa.ptr, 0u) == 0) {
+                    return@withLock -1
+                }
+                SetHandleInformation(readPipe.value, HANDLE_FLAG_INHERIT.convert(), 0u)
+
+                val nulInput = CreateFileW(
+                    lpFileName = "NUL",
+                    dwDesiredAccess = 0x80000000u, // GENERIC_READ
+                    dwShareMode = (FILE_SHARE_READ or FILE_SHARE_WRITE).convert(),
+                    lpSecurityAttributes = sa.ptr,
+                    dwCreationDisposition = OPEN_EXISTING.convert(),
+                    dwFlagsAndAttributes = 0x80u, // FILE_ATTRIBUTE_NORMAL
+                    hTemplateFile = null,
+                )
+                val hasNulInput = nulInput != null && nulInput != INVALID_HANDLE_VALUE
+
+                val si = alloc<STARTUPINFOW>().apply {
+                    cb = sizeOf<STARTUPINFOW>().convert()
+                    dwFlags = STARTF_USESTDHANDLES.convert()
+                    hStdOutput = writePipe.value
+                    hStdError = writePipe.value
+                    hStdInput = if (hasNulInput) nulInput else INVALID_HANDLE_VALUE
+                }
+
+                val cmdBuf = cmdLine.wcstr.getPointer(this)
+                val ok = CreateProcessW(
+                    lpApplicationName = null,
+                    lpCommandLine = cmdBuf,
+                    lpProcessAttributes = null,
+                    lpThreadAttributes = null,
+                    bInheritHandles = 1,
+                    dwCreationFlags = (CREATE_NO_WINDOW or CREATE_SUSPENDED).convert(),
+                    lpEnvironment = null,
+                    lpCurrentDirectory = cwd,
+                    lpStartupInfo = si.ptr,
+                    lpProcessInformation = pi.ptr,
+                ) != 0
+
+                // Parent closes inheritable handles BEFORE releasing win32SpawnHandleLock so sibling
+                // concurrent CreateProcessW calls can never inherit our pipe write-end and deadlock EOF.
+                CloseHandle(writePipe.value)
+                if (hasNulInput) CloseHandle(nulInput)
+                if (ok) 1 else 0
+            }
+            if (launchState < 0) {
                 return@withContext ProcessResult(output = "Failed to create output pipe", exitCode = 1)
             }
-            SetHandleInformation(readPipe.value, HANDLE_FLAG_INHERIT.convert(), 0u)
-
-            val nulInput = CreateFileW(
-                lpFileName = "NUL",
-                dwDesiredAccess = 0x80000000u, // GENERIC_READ
-                dwShareMode = (FILE_SHARE_READ or FILE_SHARE_WRITE).convert(),
-                lpSecurityAttributes = sa.ptr,
-                dwCreationDisposition = OPEN_EXISTING.convert(),
-                dwFlagsAndAttributes = 0x80u, // FILE_ATTRIBUTE_NORMAL
-                hTemplateFile = null,
-            )
-            val hasNulInput = nulInput != null && nulInput != INVALID_HANDLE_VALUE
-
-            val si = alloc<STARTUPINFOW>().apply {
-                cb = sizeOf<STARTUPINFOW>().convert()
-                dwFlags = STARTF_USESTDHANDLES.convert()
-                hStdOutput = writePipe.value
-                hStdError = writePipe.value
-                hStdInput = if (hasNulInput) nulInput else INVALID_HANDLE_VALUE
-            }
-            val pi = alloc<PROCESS_INFORMATION>()
-
-            val cmdLine = resolveWin32ShellCommandLine(command, shell)
-            val cmdBuf = cmdLine.wcstr.getPointer(this)
-            val launched = CreateProcessW(
-                lpApplicationName = null,
-                lpCommandLine = cmdBuf,
-                lpProcessAttributes = null,
-                lpThreadAttributes = null,
-                bInheritHandles = 1,
-                dwCreationFlags = (CREATE_NO_WINDOW or CREATE_SUSPENDED).convert(),
-                lpEnvironment = null,
-                lpCurrentDirectory = cwd,
-                lpStartupInfo = si.ptr,
-                lpProcessInformation = pi.ptr,
-            ) != 0
-
-            // Parent does not write to the pipe or read from NUL; close immediately so EOF triggers cleanly.
-            CloseHandle(writePipe.value)
-            if (hasNulInput) CloseHandle(nulInput)
+            val launched = launchState > 0
 
             if (!launched) {
                 CloseHandle(readPipe.value)

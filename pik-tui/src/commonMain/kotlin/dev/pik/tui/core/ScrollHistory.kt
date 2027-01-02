@@ -29,6 +29,8 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
     private var childInvalidatedEpoch: Long = 0L
     private var dirtyFrom: Int = 0
     private var exactValid: Boolean = true
+    private var suffixValidFrom: Int = 0
+    private var suffixDirtyFrom: Int = 0
     private var estimatedTotalHeight: Int = 0
     private var lastWidth: Int = -1
     private var lastVersion: Long = version()
@@ -63,6 +65,9 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         if (exactValid) {
             dirtyFrom = minOf(dirtyFrom, index)
         }
+        if (suffixValidFrom <= index) {
+            suffixDirtyFrom = minOf(suffixDirtyFrom, index)
+        }
         cachedFlatDirty = true
         clearViewportCaches()
     }
@@ -71,6 +76,9 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         val index = positions[component] ?: return
         entries[index].dirty = true
         dirtyFrom = minOf(dirtyFrom, index)
+        if (index >= suffixValidFrom) {
+            suffixDirtyFrom = minOf(suffixDirtyFrom, index)
+        }
         cachedFlatDirty = true
         clearViewportCaches()
     }
@@ -82,6 +90,8 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         positions.remove(removed.child)
         estimatedTotalHeight = (estimatedTotalHeight - removed.height).coerceAtLeast(0)
         dirtyFrom = minOf(dirtyFrom, entries.size)
+        suffixValidFrom = minOf(suffixValidFrom, entries.size)
+        suffixDirtyFrom = minOf(suffixDirtyFrom, entries.size)
         cachedFlatDirty = true
         clearViewportCaches()
         return removed.child
@@ -92,6 +102,8 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         positions.clear()
         dirtyFrom = 0
         exactValid = true
+        suffixValidFrom = 0
+        suffixDirtyFrom = 0
         estimatedTotalHeight = 0
         cachedFlatLines = null
         cachedFlatDirty = true
@@ -103,6 +115,8 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         childInvalidatedEpoch = layoutEpoch
         exactValid = false
         dirtyFrom = 0
+        suffixValidFrom = entries.size
+        suffixDirtyFrom = entries.size
         cachedFlatLines = null
         cachedFlatDirty = true
         clearViewportCaches()
@@ -137,6 +151,8 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
             lastWidth = width
             exactValid = false
             dirtyFrom = 0
+            suffixValidFrom = entries.size
+            suffixDirtyFrom = entries.size
             clearViewportCaches()
         }
     }
@@ -193,21 +209,26 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         }
         dirtyFrom = entries.size
         exactValid = true
+        suffixValidFrom = 0
+        suffixDirtyFrom = entries.size
         return rows
     }
 
-    private fun sliceExactRange(top: Int, end: Int): ArrayList<String> {
+    private fun sliceExactRange(top: Int, end: Int): ArrayList<String> =
+        sliceRange(0, entries.size, top, end)
+
+    private fun sliceRange(rangeStart: Int, rangeEnd: Int, top: Int, end: Int): ArrayList<String> {
         val count = (end - top).coerceAtLeast(0)
         val slice = ArrayList<String>(count)
-        if (count == 0 || entries.isEmpty()) return slice
-        var low = 0
-        var high = entries.size
+        if (count == 0 || rangeStart >= rangeEnd) return slice
+        var low = rangeStart
+        var high = rangeEnd
         while (low < high) {
             val mid = (low + high) ushr 1
             if (entries[mid].end <= top) low = mid + 1 else high = mid
         }
         var curIdx = low
-        while (curIdx < entries.size) {
+        while (curIdx < rangeEnd) {
             val entry = entries[curIdx]
             val segStart = entry.end - entry.lines.size
             if (segStart >= end) break
@@ -240,7 +261,7 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         if (entries.isEmpty()) {
             return ViewportSlice(emptyList(), contentHeight = 0, scrollTop = 0, linesFromBottom = 0)
         }
-        if (entries.size <= LAZY_ENTRY_THRESHOLD || (exactValid && dirtyFrom >= entries.size)) {
+        if (exactValid || (entries.size <= LAZY_ENTRY_THRESHOLD && estimatedTotalHeight <= safeVp * 4)) {
             val all = scrollLines(width)
             val total = all.size
             val maxTop = (total - safeVp).coerceAtLeast(0)
@@ -258,50 +279,56 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         }
 
         val needed = safeFromBottom.toLong() + safeVp.toLong()
-        val reversedSegs = ArrayList<List<String>>(16)
-        var collected = 0
-        var idx = entries.lastIndex
-        while (idx >= 0 && collected.toLong() < needed) {
-            val seg = ensureMeasured(entries[idx], width)
-            if (seg.isNotEmpty()) {
-                reversedSegs.add(seg)
-                collected += seg.size
+        var suffixTotal: Int
+        if (suffixValidFrom < entries.size) {
+            if (suffixDirtyFrom < entries.size) {
+                val start = maxOf(suffixValidFrom, suffixDirtyFrom)
+                var acc = if (start == suffixValidFrom) 0 else entries[start - 1].end
+                for (i in start until entries.size) {
+                    acc += ensureMeasured(entries[i], width).size
+                    entries[i].end = acc
+                }
+                suffixDirtyFrom = entries.size
             }
-            idx--
+            suffixTotal = entries[entries.lastIndex].end
+        } else {
+            suffixValidFrom = entries.size
+            suffixDirtyFrom = entries.size
+            suffixTotal = 0
         }
 
-        val reachedTop = idx < 0
-        if (reachedTop) {
-            var end = 0
-            for (i in entries.indices) {
-                end += entries[i].lines.size
-                entries[i].end = end
+        if (suffixTotal.toLong() < needed && suffixValidFrom > 0) {
+            var idx = suffixValidFrom - 1
+            while (idx >= 0 && suffixTotal.toLong() < needed) {
+                suffixTotal += ensureMeasured(entries[idx], width).size
+                idx--
             }
-            estimatedTotalHeight = end
+            val newFrom = idx + 1
+            var acc = 0
+            for (i in newFrom until entries.size) {
+                acc += entries[i].lines.size
+                entries[i].end = acc
+            }
+            suffixValidFrom = newFrom
+            suffixDirtyFrom = entries.size
+            suffixTotal = acc
+        }
+
+        val reachedTop = suffixValidFrom == 0
+        if (reachedTop) {
+            estimatedTotalHeight = suffixTotal
             dirtyFrom = entries.size
             exactValid = true
         }
-        val totalHeight = if (reachedTop) collected else maxOf(estimatedTotalHeight, collected)
+        val totalHeight = if (reachedTop) suffixTotal else maxOf(estimatedTotalHeight, suffixTotal)
         val maxTop = (totalHeight - safeVp).coerceAtLeast(0)
         val clampedFromBottom = safeFromBottom.coerceIn(0, maxTop)
         val resolvedScrollTop = (maxTop - clampedFromBottom).coerceAtLeast(0)
 
-        // Extract lines [collected - clampedFromBottom - safeVp ..< collected - clampedFromBottom)
-        val sliceEndInCollected = (collected - clampedFromBottom).coerceIn(0, collected)
-        val sliceStartInCollected = (sliceEndInCollected - safeVp).coerceAtLeast(0)
-        val slice = ArrayList<String>((sliceEndInCollected - sliceStartInCollected).coerceAtLeast(0))
-        var offset = 0
-        for (k in reversedSegs.lastIndex downTo 0) {
-            val seg = reversedSegs[k]
-            val segEnd = offset + seg.size
-            if (segEnd > sliceStartInCollected && offset < sliceEndInCollected) {
-                val from = (sliceStartInCollected - offset).coerceAtLeast(0)
-                val to = (sliceEndInCollected - offset).coerceAtMost(seg.size)
-                for (r in from until to) slice.add(seg[r])
-            }
-            offset = segEnd
-            if (offset >= sliceEndInCollected) break
-        }
+        // Extract lines [suffixTotal - clampedFromBottom - safeVp ..< suffixTotal - clampedFromBottom) via O(log N) binary search
+        val sliceEndInSuffix = (suffixTotal - clampedFromBottom).coerceIn(0, suffixTotal)
+        val sliceStartInSuffix = (sliceEndInSuffix - safeVp).coerceAtLeast(0)
+        val slice = sliceRange(suffixValidFrom, entries.size, sliceStartInSuffix, sliceEndInSuffix)
         val result = ViewportSlice(
             lines = slice,
             contentHeight = totalHeight,
@@ -335,7 +362,7 @@ public class ScrollHistory(private val version: () -> Long = { 0L }) : Component
         if (entries.isEmpty()) {
             return ViewportSlice(emptyList(), contentHeight = 0, scrollTop = 0, linesFromBottom = 0)
         }
-        if (entries.size <= LAZY_ENTRY_THRESHOLD || (exactValid && dirtyFrom >= entries.size)) {
+        if (exactValid || (entries.size <= LAZY_ENTRY_THRESHOLD && estimatedTotalHeight <= safeVp * 4)) {
             val all = scrollLines(width)
             val total = all.size
             val maxTop = (total - safeVp).coerceAtLeast(0)

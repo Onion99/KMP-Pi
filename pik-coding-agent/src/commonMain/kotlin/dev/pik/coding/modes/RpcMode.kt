@@ -193,10 +193,12 @@ public suspend fun runRpcMode(
                 emitJson(rpcError(id, type, e.message ?: e.toString()))
             }
         }
-        // EOF on stdin: no further `extension_ui_response` can arrive, so cancel pending UI dialogs
-        // and background CLI discovery before joining active async jobs so shutdown never hangs.
+        // EOF on stdin: no further `extension_ui_response` can arrive, so cancel pending UI dialogs,
+        // stop any long-running autonomous loop, and cancel background CLI discovery before joining
+        // finite in-flight async commands so crashed parent clients never hang RPC mode forever.
         cliRefreshJob?.cancel()
         uiBridge.cancelAllPending("RPC input stream closed")
+        runCatching { loopState.stopAndClear("RPC input stream closed") }
         activeAsyncJobs.forEach { it.join() }
         uiBridge.flushPendingNotifications()
     } finally {

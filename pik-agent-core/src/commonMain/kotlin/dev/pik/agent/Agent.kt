@@ -185,6 +185,7 @@ public class Agent(options: AgentOptions) {
     @Volatile
     private var history = MessageHistory(buildInitialMessages(options.initialState))
     private var _isStreaming: Boolean = false
+    @Volatile
     private var _streamingMessage: AgentMessage? = null
     private var _pendingToolCalls: MutableSet<String> = LinkedHashSet()
     private var _errorMessage: String? = null
@@ -626,11 +627,13 @@ public class Agent(options: AgentOptions) {
     private suspend fun processEvent(event: AgentEvent) {
         when (event) {
             is AgentEvent.MessageUpdate -> {
-                // O(1) hot path synchronized with stateLock so concurrent setter updates are never overwritten
-                stateLock.withLock {
-                    if (_streamingMessage !== event.message) {
-                        _streamingMessage = event.message
-                        _stateFlow.value = _stateFlow.value.copy(streamingMessage = event.message)
+                // O(1) lock-free fast path when throttled preview snapshot reference is unchanged
+                if (_streamingMessage !== event.message) {
+                    stateLock.withLock {
+                        if (_streamingMessage !== event.message) {
+                            _streamingMessage = event.message
+                            _stateFlow.value = _stateFlow.value.copy(streamingMessage = event.message)
+                        }
                     }
                 }
                 val snap = listenersSnapshot

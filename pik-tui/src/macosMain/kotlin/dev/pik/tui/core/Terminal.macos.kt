@@ -366,38 +366,42 @@ public class MacOsPosixTerminal(
         }
     }
 
+    private val writeLock: TuiLock = createTuiLock()
+
     override fun write(data: String) {
         if (data.isEmpty()) return
         val bytes = data.encodeToByteArray()
-        var offset = 0
-        var eagainRetries = 0
-        bytes.usePinned { pinned ->
-            while (offset < bytes.size) {
-                val n = write(STDOUT_FILENO, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
-                if (n > 0) {
-                    offset += n
-                    eagainRetries = 0
-                } else if (n < 0 && errno == EINTR) {
-                    continue
-                } else if (n < 0 && errno == EAGAIN) {
-                    if (++eagainRetries > 50) break
-                    val canWrite = memScoped {
-                        val pfd = alloc<pollfd>().apply {
-                            fd = STDOUT_FILENO
-                            events = POLLOUT.convert()
+        writeLock.withLock {
+            var offset = 0
+            var eagainRetries = 0
+            bytes.usePinned { pinned ->
+                while (offset < bytes.size) {
+                    val n = write(STDOUT_FILENO, pinned.addressOf(offset), (bytes.size - offset).convert()).toInt()
+                    if (n > 0) {
+                        offset += n
+                        eagainRetries = 0
+                    } else if (n < 0 && errno == EINTR) {
+                        continue
+                    } else if (n < 0 && errno == EAGAIN) {
+                        if (++eagainRetries > 50) break
+                        val canWrite = memScoped {
+                            val pfd = alloc<pollfd>().apply {
+                                fd = STDOUT_FILENO
+                                events = POLLOUT.convert()
+                            }
+                            var pollRes: Int
+                            do {
+                                pollRes = poll(pfd.ptr, 1u, 100)
+                            } while (pollRes < 0 && errno == EINTR)
+                            val revents = pfd.revents.toInt()
+                            pollRes > 0 &&
+                                (revents and POLLOUT) != 0 &&
+                                (revents and (POLLERR or POLLHUP or POLLNVAL)) == 0
                         }
-                        var pollRes: Int
-                        do {
-                            pollRes = poll(pfd.ptr, 1u, 100)
-                        } while (pollRes < 0 && errno == EINTR)
-                        val revents = pfd.revents.toInt()
-                        pollRes > 0 &&
-                            (revents and POLLOUT) != 0 &&
-                            (revents and (POLLERR or POLLHUP or POLLNVAL)) == 0
+                        if (!canWrite) break
+                    } else {
+                        break
                     }
-                    if (!canWrite) break
-                } else {
-                    break
                 }
             }
         }

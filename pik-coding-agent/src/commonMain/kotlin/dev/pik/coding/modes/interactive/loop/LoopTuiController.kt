@@ -27,10 +27,12 @@ import dev.pik.coding.runtime.AgentSessionEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
+import kotlin.time.TimeSource
 
 private const val MAX_EXPANDED_LOOP_STEPS: Int = 3
 private const val MAX_FOLDED_TRACK_STEPS: Int = 24
@@ -60,7 +62,15 @@ public class LoopTuiController(
     private var activeHandle: LoopRunHandle? = null
 
     @Volatile
+    private var resumeInFlight: Boolean = false
+
+    @Volatile
     private var collectorJob: Job? = null
+
+    @Volatile
+    private var throttledRenderJob: Job? = null
+
+    private var lastSessionRenderMark: TimeSource.Monotonic.ValueTimeMark? = null
 
     @Volatile
     private var focusedTrackId: String? = null // null == Overview (0)
@@ -196,8 +206,8 @@ public class LoopTuiController(
         fromProjectConfig: Boolean = false,
         startPaused: Boolean = false,
     ): Boolean {
-        if (activeHandle?.isActive == true) {
-            onNotice("A loop run (${activeHandle?.runId}) is already active. Use `/loop stop` first.", true, false)
+        if (activeHandle?.isActive == true || resumeInFlight) {
+            onNotice("A loop run (${activeHandle?.runId ?: "resuming"}) is already active. Use `/loop stop` first.", true, false)
             return false
         }
         val host = LoopRuntimeHost.fromExistingSession(
@@ -227,8 +237,16 @@ public class LoopTuiController(
     }
 
     public fun resumeRun(runId: String, startPaused: Boolean = false) {
-        if (activeHandle?.isActive == true) {
-            onNotice("A loop run (${activeHandle?.runId}) is already active. Use `/loop stop` first.", true, false)
+        val claimed = trackViewLock.withLock {
+            if (activeHandle?.isActive == true || resumeInFlight) {
+                false
+            } else {
+                resumeInFlight = true
+                true
+            }
+        }
+        if (!claimed) {
+            onNotice("A loop run (${activeHandle?.runId ?: "resuming"}) is already active. Use `/loop stop` first.", true, false)
             return
         }
         scope.launch {
@@ -250,6 +268,8 @@ public class LoopTuiController(
                 onToast("Resumed loop $runId")
             } catch (t: Throwable) {
                 onNotice("Failed to resume loop '$runId': ${t.message}", false, true)
+            } finally {
+                trackViewLock.withLock { resumeInFlight = false }
             }
         }
     }
@@ -577,10 +597,30 @@ public class LoopTuiController(
         return true
     }
 
+    private fun requestThrottledSessionRender() {
+        val elapsed = lastSessionRenderMark?.elapsedNow()?.inWholeMilliseconds ?: Long.MAX_VALUE
+        if (elapsed >= 33L) {
+            lastSessionRenderMark = TimeSource.Monotonic.markNow()
+            trackViewportComponent.invalidate()
+            onRenderRequested()
+            return
+        }
+        if (throttledRenderJob?.isActive == true) return
+        val remaining = (33L - elapsed).coerceIn(1L, 33L)
+        throttledRenderJob = scope.launch {
+            delay(remaining)
+            lastSessionRenderMark = TimeSource.Monotonic.markNow()
+            trackViewportComponent.invalidate()
+            onRenderRequested()
+        }
+    }
+
     public fun shutdown() {
         val h = activeHandle
         collectorJob?.cancel()
         collectorJob = null
+        throttledRenderJob?.cancel()
+        throttledRenderJob = null
         if (h != null && h.isActive) {
             scope.launch { runCatching { h.stop("InteractiveMode exited") } }
         }
@@ -661,8 +701,7 @@ public class LoopTuiController(
                                 .onSessionEvent(ev.stepId, ev.roleId, ev.sessionEvent)
                         }
                         if (updated && focusedTrackId == ev.trackId) {
-                            trackViewportComponent.invalidate()
-                            onRenderRequested()
+                            requestThrottledSessionRender()
                         }
                     }
                     is LoopEvent.StepCompleted -> {

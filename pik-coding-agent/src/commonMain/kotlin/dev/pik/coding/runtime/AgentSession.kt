@@ -742,7 +742,9 @@ public class AgentSession(
         check(isCurrent(op)) { "Session or branch changed during operation" }
     }
 
+    @Volatile
     private var lastAssistantMessage: AssistantMessage? = null
+    @Volatile
     private var overflowRecoveryAttempted: Boolean = false
 
     public val isBusy: Boolean
@@ -1327,7 +1329,18 @@ public class AgentSession(
                 } else {
                     false
                 }
-                val lastId = branchEntries.lastOrNull()?.id ?: ""
+                // Pick a valid cut point (never a ToolResultMessage or SystemMessage) so switching
+                // back to an API model later never replays an orphaned ToolResultMessage.
+                var lastValidId = ""
+                for (i in branchEntries.lastIndex downTo 0) {
+                    val e = branchEntries[i]
+                    if (e !is dev.pik.coding.session.SessionMessageEntry ||
+                        (e.message.role != "toolResult" && e.message.role != "system")
+                    ) {
+                        lastValidId = e.id
+                        break
+                    }
+                }
                 val tokensBefore = currentContextTokenEstimate()
                 val summaryNote = if (nativeCompacted) {
                     "Compacted external ${model.provider} session (${binding?.remoteSessionId})."
@@ -1336,7 +1349,7 @@ public class AgentSession(
                 }
                 val cliRes = CompactionResult(
                     summary = summaryNote,
-                    firstKeptEntryId = lastId,
+                    firstKeptEntryId = lastValidId,
                     tokensBefore = tokensBefore,
                 )
                 Triple(cliRes, defaultSystemMessage, false)

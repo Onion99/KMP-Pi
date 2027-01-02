@@ -137,11 +137,7 @@ public class GoogleGenerativeAiApi(
         executeSsePost(httpClient, url, payload, headers, model, options) { sse ->
             val data = sse.data.trim()
             if (data.isEmpty()) return@executeSsePost
-            val chunk = try {
-                PikAiJson.parseToJsonElement(data).jsonObject
-            } catch (_: Exception) {
-                return@executeSsePost
-            }
+            val chunk = parseSseJsonObjectOrNull(data) ?: return@executeSsePost
 
             val inBandError = chunk["error"]
             if (inBandError != null && inBandError !is JsonNull) {

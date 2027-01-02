@@ -500,10 +500,20 @@ private class JvmStdioLineProcess private constructor(
         }
     }
 
-    override fun closeStdin() {
+    private fun closeStdinUnlocked() {
         val out = stdinStream
         stdinStream = null
         runCatching { out?.close() }
+    }
+
+    override fun closeStdin() {
+        if (writeMutex.tryLock()) {
+            try {
+                closeStdinUnlocked()
+            } finally {
+                writeMutex.unlock()
+            }
+        }
     }
 
     override fun stderrTail(): String = reader.stderrTail()
@@ -518,7 +528,7 @@ private class JvmStdioLineProcess private constructor(
             var sentGracefulEof = false
             if (writeMutex.tryLock()) {
                 try {
-                    closeStdin()
+                    closeStdinUnlocked()
                     sentGracefulEof = true
                 } finally {
                     writeMutex.unlock()

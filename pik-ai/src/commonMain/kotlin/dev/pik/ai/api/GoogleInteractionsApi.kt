@@ -41,6 +41,8 @@ import dev.pik.ai.util.transformMessages
 import dev.pik.ai.util.withProviderRetry
 import dev.pik.ai.util.withoutInitialSystemMessage
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpRedirect
+import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.request.headers
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
@@ -197,8 +199,7 @@ public class GoogleInteractionsApi(
             if (data.isEmpty() || data == "[DONE]") return@executeInteractionsSsePost
             val sseEventName = sse.event?.trim()?.lowercase()
             if (sseEventName == "ping" || sseEventName == "keepalive") return@executeInteractionsSsePost
-            val event = runCatching { PikAiJson.parseToJsonElement(data) as? JsonObject }.getOrNull()
-                ?: return@executeInteractionsSsePost
+            val event = parseSseJsonObjectOrNull(data) ?: return@executeInteractionsSsePost
             val eventType = event["event_type"]?.jsonPrimitive?.contentOrNull
                 ?: sseEventName?.takeIf { it.isNotEmpty() }
                 ?: return@executeInteractionsSsePost
@@ -625,7 +626,15 @@ private suspend fun executeInteractionsSsePost(
     shouldStop: () -> Boolean = { false },
     onEvent: suspend (ServerSentEvent) -> Unit,
 ) {
+    for ((k, v) in requestHeaders) {
+        require(isSafeProviderHeaderToken(k) && isSafeProviderHeaderValue(v)) {
+            "Invalid HTTP header name or value containing control characters"
+        }
+    }
     val timeoutMs = options.timeoutMs?.takeIf { it > 0L }
+    val wrapNoRedirect = httpClient.pluginOrNull(HttpRedirect) != null
+    val safeClient = if (wrapNoRedirect) HttpClient(httpClient.engine) { followRedirects = false } else httpClient
+    try {
     withProviderRetry(
         maxRetries = options.maxRetries ?: 2,
         maxRetryDelayMs = options.maxRetryDelayMs ?: 60_000L,
@@ -635,7 +644,7 @@ private suspend fun executeInteractionsSsePost(
             coroutineScope {
                 var headerTimer: Job? = null
                 val requestJob = launch(start = CoroutineStart.LAZY) {
-                    httpClient.preparePost(url) {
+                    safeClient.preparePost(url) {
                         if (requestHeaders.keys.none { it.equals("content-type", ignoreCase = true) }) {
                             contentType(ContentType.Application.Json)
                         }
@@ -752,6 +761,9 @@ private suspend fun executeInteractionsSsePost(
             currentCoroutineContext().ensureActive()
             throw IllegalStateException("Google response headers timed out after ${timeoutMs}ms")
         }
+    }
+    } finally {
+        if (wrapNoRedirect) runCatching { safeClient.close() }
     }
 }
 

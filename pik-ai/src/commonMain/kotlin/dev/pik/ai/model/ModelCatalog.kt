@@ -1084,11 +1084,18 @@ public class ModelRegistry(
     /**
      * Returns true when at least one non-local/non-mock/non-CLI remote provider has configured credentials.
      */
-    public fun hasAuthenticatedRemoteProvider(): Boolean =
-        getAvailable().any { model ->
-            val p = model.provider.lowercase()
-            p != KnownProvider.OLLAMA && p != KnownProvider.FAUX && !isCliProvider(p)
+    public fun hasAuthenticatedRemoteProvider(): Boolean {
+        val remoteProviders = lock.withLock {
+            val out = ArrayList<String>(modelsByProvider.size)
+            for ((p, bucket) in modelsByProvider) {
+                if (bucket.isNotEmpty() && p != KnownProvider.OLLAMA && p != KnownProvider.FAUX && !isCliProvider(p)) {
+                    out.add(p)
+                }
+            }
+            out
         }
+        return remoteProviders.any { isProviderAvailable(it) }
+    }
 
     /**
      * Picks the preferred initial model from currently available providers, prioritizing

@@ -67,7 +67,7 @@ public class LoopRoleEditorModal(
     private val baseSpec: RoleSpec = initialEntry?.spec ?: RoleSpec(
         id = "",
         description = "",
-        cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
+        cliPermission = CliPermissionPolicy.YOLO,
         readOnly = false,
     )
 
@@ -230,6 +230,8 @@ public class LoopRoleEditorModal(
                         if (toolsBuf.value.isBlank()) {
                             toolsBuf.setValue("read, grep, find, ls")
                         }
+                    } else if (cliPermission == CliPermissionPolicy.PLAN) {
+                        cliPermission = CliPermissionPolicy.YOLO
                     }
                     invalidate()
                 }

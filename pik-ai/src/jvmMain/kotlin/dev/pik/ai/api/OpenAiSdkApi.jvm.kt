@@ -1879,7 +1879,9 @@ internal fun acquireOpenAiSdkClient(
     )
     val lease = pool.acquire(cacheKey) {
         val okHttpBuilder = okhttp3.OkHttpClient.Builder()
-            .connectTimeout(Duration.ZERO)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(Duration.ofSeconds(30))
             .readTimeout(Duration.ZERO)
             .writeTimeout(Duration.ZERO)
             .callTimeout(Duration.ZERO)

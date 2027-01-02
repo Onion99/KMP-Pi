@@ -310,17 +310,22 @@ public class LoopOrchestrator(
             LoopLedgerEntry.DirectiveEnqueued(seq, now, directive)
         }
         if (mode == DirectiveMode.STEER_NOW) {
-            stateLock.withLock {
+            // Never call active.steer() while holding stateLock to prevent lock-order inversion with AgentSession.sessionLock.
+            val liveTarget = stateLock.withLock {
                 val candidate = if (trackId != null) {
                     activeSessionsByTrack[trackId]?.let { trackId to it }
                 } else {
                     activeSessionsByTrack.entries.firstOrNull { it.value.isBusy }?.let { it.key to it.value }
                 }
-                val liveTarget = candidate?.takeIf { it.second.isBusy }
-                if (liveTarget != null) {
-                    val (liveTrackId, active) = liveTarget
-                    active.steer(text)
-                    liveSteeredDirectivesByTrack.getOrPut(liveTrackId) { mutableListOf() }.add(directive.id to text)
+                candidate?.takeIf { it.second.isBusy }
+            }
+            if (liveTarget != null) {
+                val (liveTrackId, active) = liveTarget
+                active.steer(text)
+                stateLock.withLock {
+                    if (activeSessionsByTrack[liveTrackId] === active) {
+                        liveSteeredDirectivesByTrack.getOrPut(liveTrackId) { mutableListOf() }.add(directive.id to text)
+                    }
                 }
             }
         }
@@ -1080,8 +1085,12 @@ public class LoopOrchestrator(
                 for (branch in parallel.branches) {
                     val ws = allocated[branch.trackId] ?: continue
                     if (ws.isWorktree) {
-                        val succeeded = stateLock.withLock { branchSucceeded[branch.trackId] == true }
-                        val fin = workspaceManager.finalizeWorktree(ws, succeeded = succeeded)
+                        val (wasStopped, succeeded) = stateLock.withLock {
+                            stopRequested to (branchSucceeded[branch.trackId] == true)
+                        }
+                        // Preserve worktree intact when run was intentionally stopped so resume() can reuse it.
+                        if (wasStopped && !succeeded) continue
+                        val fin = workspaceManager.finalizeWorktree(ws, succeeded = succeeded && !wasStopped)
                         if (fin.patchText != null) {
                             val key = "worktree_patch_${branch.trackId}"
                             persistBlackboardWrite(branch.trackId, "worktree", key, fin.patchText)
@@ -1558,6 +1567,12 @@ public class LoopOrchestrator(
                 usageDelta = withContext(NonCancellable) {
                     trackSessions.releaseAfterStep(acquired, step, role, workspace.effectiveCwd, workspace.readOnly)
                 }
+            }
+
+            // If the run or track was intentionally stopped while this step was active, exit cleanly
+            // without retrying, recording a synthetic failed StepCompleted, or flipping STOPPED -> FAILED.
+            if (isTrackStopped(trackId) && !stateLock.withLock { failedRequested }) {
+                break
             }
 
             for (warn in extractionWarnings) {
@@ -2101,9 +2116,13 @@ public class LoopOrchestrator(
             state.blackboard[cond.key]?.value == cond.expected
         }
         is StopCondition.CommandExitZero -> {
-            val res = runCatching {
+            val res = try {
                 host.processExecutor.executeWithSpill(cond.command, effectiveCwd, timeoutMs = cond.timeoutMs)
-            }.getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
             res != null && !res.timedOut && !res.cancelled && res.exitCode == 0
         }
         is StopCondition.AllOf -> cond.conditions.isNotEmpty() && cond.conditions.all { evaluateStopCondition(it, trackId, effectiveCwd) }
@@ -2124,9 +2143,12 @@ public class LoopOrchestrator(
     }
 
     private fun computeBackoffMs(guardrails: LoopGuardrails, attempt: Int): Long {
-        var ms = guardrails.errorBackoffBaseMs.coerceAtLeast(100L)
-        repeat((attempt - 1).coerceAtLeast(0)) {
-            ms = min(ms * 2L, guardrails.errorBackoffMaxMs.coerceAtLeast(ms))
+        val base = guardrails.errorBackoffBaseMs.coerceAtLeast(100L)
+        val cap = guardrails.errorBackoffMaxMs.coerceAtLeast(base)
+        var ms = base
+        val doublings = (attempt - 1).coerceIn(0, 60)
+        repeat(doublings) {
+            ms = if (ms >= cap / 2L) cap else ms * 2L
         }
         return ms
     }
@@ -2255,7 +2277,7 @@ public class LoopOrchestrator(
     }
 
     private fun emitSessionEvent(event: LoopEvent.StepSessionEvent) {
-        if (eventHub.hasSessionSubscribers) {
+        if (eventHub.hasSessionSubscribers || eventHub.wantsStartupBuffer()) {
             eventHub.publishSessionEvent(event)
         }
         if (_events.subscriptionCount.value > 0) {
@@ -2276,11 +2298,18 @@ public class LoopOrchestrator(
         private val lock = createPikLock()
         private val subscribers = LinkedHashSet<Subscriber>()
         private val recentLifecycle = ArrayDeque<LoopEvent>()
+        private val startupSessionReplay = ArrayDeque<LoopEvent.StepSessionEvent>()
+        private var everHadSessionSubscriber: Boolean = false
         private var closed: Boolean = false
 
         @Volatile
         var hasSessionSubscribers: Boolean = false
             private set
+
+        @Volatile
+        private var everHadSessionSubscriberFlag: Boolean = false
+
+        fun wantsStartupBuffer(): Boolean = !everHadSessionSubscriberFlag
 
         private var sessionSubCount: Int = 0
 
@@ -2290,6 +2319,12 @@ public class LoopOrchestrator(
                 recentLifecycle.addLast(event)
                 while (recentLifecycle.size > MAX_REPLAY_LIFECYCLE) recentLifecycle.removeFirst()
                 for (sub in subscribers) {
+                    if (sub.lifecycleQueue.size >= MAX_BUFFERED_LIFECYCLE_EVENTS) {
+                        // Preserve RunStarted (index 0) and drop oldest non-terminal intermediate event
+                        if (sub.lifecycleQueue.size > 1) {
+                            sub.lifecycleQueue.removeAt(1)
+                        }
+                    }
                     sub.lifecycleQueue.addLast(SequencedEvent(sub.nextSeq++, event))
                     sub.signal.trySend(Unit)
                 }
@@ -2298,7 +2333,16 @@ public class LoopOrchestrator(
 
         fun publishSessionEvent(event: LoopEvent.StepSessionEvent) {
             lock.withLock {
-                if (closed || sessionSubCount == 0) return@withLock
+                if (closed) return@withLock
+                if (sessionSubCount == 0) {
+                    if (!everHadSessionSubscriber) {
+                        if (startupSessionReplay.size >= MAX_STARTUP_SESSION_REPLAY) {
+                            startupSessionReplay.removeFirst()
+                        }
+                        startupSessionReplay.addLast(event)
+                    }
+                    return@withLock
+                }
                 for (sub in subscribers) {
                     if (!sub.wantsSessionEvents) continue
                     // Strict O(1) ring-buffer drop-oldest without scanning or shifting lifecycle events
@@ -2347,6 +2391,25 @@ public class LoopOrchestrator(
                         sub.lifecycleQueue.addLast(SequencedEvent(sub.nextSeq++, ev))
                     }
                 }
+                if (includeSessionEvents && !everHadSessionSubscriber && startupSessionReplay.isNotEmpty()) {
+                    // Insert startup session events BEFORE terminal RunCompleted so lifecycle ordering stays valid.
+                    val terminal = if (sub.lifecycleQueue.lastOrNull()?.event is LoopEvent.RunCompleted) {
+                        sub.lifecycleQueue.removeLast()
+                    } else {
+                        null
+                    }
+                    for (ev in startupSessionReplay) {
+                        sub.sessionQueue.addLast(SequencedEvent(sub.nextSeq++, ev))
+                    }
+                    if (terminal != null) {
+                        sub.lifecycleQueue.addLast(SequencedEvent(sub.nextSeq++, terminal.event))
+                    }
+                    startupSessionReplay.clear()
+                }
+                if (includeSessionEvents) {
+                    everHadSessionSubscriber = true
+                    everHadSessionSubscriberFlag = true
+                }
                 if (!closed) {
                     subscribers.add(sub)
                     if (includeSessionEvents) {
@@ -2389,6 +2452,8 @@ public class LoopOrchestrator(
         companion object {
             private const val MAX_REPLAY_LIFECYCLE = 64
             private const val MAX_BUFFERED_SESSION_EVENTS = 512
+            private const val MAX_BUFFERED_LIFECYCLE_EVENTS = 8_192
+            private const val MAX_STARTUP_SESSION_REPLAY = 64
         }
     }
 

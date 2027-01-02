@@ -440,14 +440,12 @@ public class LoopTrackViewportComponent(
                     addRow("  tools: $toolLine")
                 }
                 if (view.liveThinking.isNotBlank() && view.liveText.isBlank()) {
-                    val tailThink = view.liveThinking.lineSequence().toList().takeLast(3)
-                    for (tl in tailThink) {
+                    for (tl in extractLastLinesFast(view.liveThinking, 3)) {
                         addRow(InteractiveTheme.muted("  [thinking] ${tl.trimEnd()}"))
                     }
                 }
                 if (view.liveText.isNotBlank()) {
-                    val textLines = view.liveText.lineSequence().toList().takeLast(14)
-                    for (tl in textLines) {
+                    for (tl in extractLastLinesFast(view.liveText, 14)) {
                         addRow("  ${tl.trimEnd()}")
                     }
                 } else if (view.liveTools.isEmpty() && view.liveThinking.isBlank()) {
@@ -466,6 +464,42 @@ public class LoopTrackViewportComponent(
         cachedLines = lines
         return lines
     }
+}
+
+private fun extractLastLinesFast(text: String, maxLines: Int): List<String> {
+    if (text.isEmpty() || maxLines <= 0) return emptyList()
+    var end = text.length
+    var count = 0
+    var pos = end - 1
+    var start = 0
+    while (pos >= 0) {
+        val nl = text.lastIndexOf('\n', pos)
+        count++
+        if (nl < 0) {
+            start = 0
+            break
+        }
+        if (count >= maxLines) {
+            start = nl + 1
+            break
+        }
+        pos = nl - 1
+        if (pos < 0) {
+            start = 0
+            break
+        }
+    }
+    val out = ArrayList<String>(maxLines)
+    var cur = start
+    while (cur <= end) {
+        val nl = text.indexOf('\n', cur)
+        val lineEnd = if (nl < 0 || nl >= end) end else nl
+        val trimEnd = if (lineEnd > cur && text[lineEnd - 1] == '\r') lineEnd - 1 else lineEnd
+        out.add(text.substring(cur, trimEnd))
+        if (nl < 0 || nl >= end) break
+        cur = nl + 1
+    }
+    return out
 }
 
 /**

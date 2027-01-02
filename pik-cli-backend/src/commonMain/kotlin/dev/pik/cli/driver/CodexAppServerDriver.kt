@@ -1476,6 +1476,9 @@ public class CodexAppServerDriver(
                                 if (srv.env.isNotEmpty()) put("env", buildJsonObject { srv.env.forEach { (k, v) -> put(k, v) } })
                             } else if (!srv.url.isNullOrBlank()) {
                                 put("url", srv.url)
+                                if (srv.headers.isNotEmpty()) {
+                                    put("http_headers", buildJsonObject { srv.headers.forEach { (k, v) -> put(k, v) } })
+                                }
                             }
                         },
                     )

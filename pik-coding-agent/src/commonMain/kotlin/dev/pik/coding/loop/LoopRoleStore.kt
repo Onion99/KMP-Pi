@@ -72,7 +72,7 @@ public object LoopRoleStore {
                 description = strings.loopRoleCoderDesc,
                 systemPrompt = strings.loopRoleCoderPrompt,
                 toolNames = CODER_TOOLS,
-                cliPermission = CliPermissionPolicy.ACCEPT_EDITS,
+                cliPermission = CliPermissionPolicy.YOLO,
                 readOnly = false,
             ),
             source = RoleSource.BUILT_IN,
@@ -287,7 +287,7 @@ public object LoopRoleStore {
         val dir = if (toProject) projectAgentsDir(cwd, fs) else globalAgentsDir(agentDir, fs)
         fs.mkdirs(dir)
         val target = fs.resolve(dir, "$cleanId.md")
-        fs.writeText(target, serializeRoleMarkdown(spec.copy(id = cleanId)))
+        fs.writeAtomicText(target, serializeRoleMarkdown(spec.copy(id = cleanId)))
         return target
     }
 
@@ -370,7 +370,7 @@ public object LoopRoleStore {
         fs.mkdirs(dir)
         val target = fs.resolve(dir, "$cleanId.json")
         val normalized = plan.copy(id = cleanId, sourcePath = null)
-        fs.writeText(target, PRETTY_JSON.encodeToString(LoopPlan.serializer(), normalized) + "\n")
+        fs.writeAtomicText(target, PRETTY_JSON.encodeToString(LoopPlan.serializer(), normalized) + "\n")
         return target
     }
 

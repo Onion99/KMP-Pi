@@ -631,6 +631,9 @@ public object ZhStrings : PikStrings {
     override fun loopSavePlanFailed(msg: String?): String = "保存蓝图失败：$msg"
     override val loopSavePlanScopeTitle: String = "选择蓝图保存位置"
     override val loopSavePlanIdTitle: String = "保存 LoopPlan JSON"
+    override val loopRenamePlanTitle: String = "重命名蓝图显示名称"
+    override val loopRenamePlanPrompt: String = "蓝图显示名称（留空则使用蓝图 ID）："
+    override val loopRenamePlanPlaceholder: String = "如 百倍性能优化接力"
     override fun loopRestoredLastTemplate(name: String): String = "✓ 已恢复上次模板「$name」"
     override fun loopDryRunTitle(stepId: String): String = "Dry-Run 预览 · $stepId（零副作用）"
 
@@ -639,6 +642,7 @@ public object ZhStrings : PikStrings {
     override val studioAiDraftingTag: String = " · 起草中..."
     override fun studioAiRolesBadge(count: Int): String = " · ${count} AI角色"
     override fun studioSavedPlanBanner(path: String): String = "✓ 已保存蓝图 → $path"
+    override fun studioRenamedPlanBanner(planName: String): String = "✓ 已更新蓝图名称「$planName」"
     override val studioAiDraftingHint: String = "正在生成角色与蓝图..."
     override fun studioAiDraftDoneBanner(planName: String, repaired: Boolean, mappedRoles: Int, aiRoles: Int, steps: Int, warnings: Int): String {
         val repairTag = if (repaired) " (自动修复)" else ""
@@ -830,7 +834,7 @@ public object ZhStrings : PikStrings {
     override val nodeRepeatSourceStep: String = "来源步骤"
     override val nodeRepeatExpectedValue: String = "期望值"
     override val nodeRepeatOptional: String = "（可选）"
-    override val nodeRepeatSourceStepPlaceholder: String = "留空看最近一步，或填 step-reviewer"
+    override val nodeRepeatSourceStepPlaceholder: String = "留空看最近一步，或填 step-coder"
     override val nodeRepeatTriggerKindLabel: String = "触发方式"
     override val nodeRepeatTriggerArgLabel: String = "触发参数"
     override val nodeRepeatTriggerMsHint: String = "毫秒数，如 3000"
@@ -939,8 +943,6 @@ public object ZhStrings : PikStrings {
     override fun loopPresetRingPlanName(roles: List<String>): String =
         "多角色接力环 (${roles.joinToString(" → ")})"
     override val loopPresetRingPlanDesc: String = "多角色按序接力循环推进，达标后结束"
-    override val loopPresetRingPlannerStepPrompt: String = loopRolePlannerPrompt
-    override val loopPresetRingCoderStepPrompt: String = loopRoleCoderPrompt
     override fun loopPresetRingStageStepPrompt(roleId: String): String = "完成「$roleId」阶段任务，并向下一角色交接关键结果。"
 
     override fun loopDefaultReadOnlyStepPrompt(roleId: String): String =

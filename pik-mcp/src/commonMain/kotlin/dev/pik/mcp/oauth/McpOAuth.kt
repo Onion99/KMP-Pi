@@ -567,16 +567,40 @@ public fun isHttpsOrLoopback(url: String): Boolean {
     }
 }
 
+private fun isPrivateOrInternalIpv4(addr: Long): Boolean {
+    val first = addr ushr 24
+    val second = (addr ushr 16) and 0xFFL
+    if (first == 10L) return true // 10.0.0.0/8 RFC 1918
+    if (first == 172L && second in 16L..31L) return true // 172.16.0.0/12 RFC 1918
+    if (first == 192L && second == 168L) return true // 192.168.0.0/16 RFC 1918
+    if (first == 100L && second in 64L..127L) return true // 100.64.0.0/10 RFC 6598 CGNAT
+    return false
+}
+
+private fun isPrivateOrInternalHost(host: String): Boolean {
+    val normalized = host.trimEnd('.')
+    if (normalized.startsWith("[")) {
+        val h = parseCanonicalIpv6(normalized) ?: return true
+        if ((h[0] and 0xFE00) == 0xFC00) return true // fc00::/7 IPv6 ULA
+        val embedded = extractEmbeddedIpv4FromIpv6(h)
+        if (embedded != null && isPrivateOrInternalIpv4(embedded)) return true
+        return false
+    }
+    val ipv4 = parseCanonicalIpv4(normalized)
+    return ipv4.kind == NumericIpv4Parse.VALID && isPrivateOrInternalIpv4(ipv4.addr)
+}
+
 /**
  * Validates that an OAuth discovery/authorization/token/registration endpoint is safe against SSRF:
  * rejects non-HTTPS remote URLs, cloud metadata/link-local hosts, userinfo spoofing, and blocks
- * remote HTTPS servers from pivoting OAuth requests onto localhost/loopback services.
+ * remote HTTPS servers from pivoting OAuth requests onto localhost/loopback or private/internal RFC1918/ULA networks.
  */
 public fun isAllowedOAuthEndpoint(url: String, allowLoopback: Boolean): Boolean {
     val parsed = parseAndValidateUrlHost(url) ?: return false
     if (isBlockedMetadataOrUnspecifiedHost(parsed.host)) return false
     val loopback = isLoopbackHost(parsed.host)
     if (loopback && !allowLoopback) return false
+    if (!allowLoopback && isPrivateOrInternalHost(parsed.host)) return false
     return when (parsed.scheme) {
         "https" -> true
         "http" -> allowLoopback && (parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "[::1]")

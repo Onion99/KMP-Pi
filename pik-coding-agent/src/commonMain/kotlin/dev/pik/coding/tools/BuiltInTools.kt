@@ -13,6 +13,7 @@ import dev.pik.coding.platform.ProcessExecutor
 import dev.pik.coding.platform.ShellKind
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.coding.platform.directoryScanner
+import dev.pik.coding.platform.ioDispatcher
 import dev.pik.coding.platform.isWindowsPlatform
 import dev.pik.coding.platform.positionedFiles
 import dev.pik.coding.platform.runNativeSearchBinary
@@ -386,7 +387,7 @@ public class WriteTool(
             if (fs.exists(absPath) && fs.isDirectory(absPath)) {
                 throw IllegalArgumentException("Path is a directory, not a file: $rawPath")
             }
-            fs.writeText(absPath, content)
+            fs.writeAtomicText(absPath, content)
             val byteLen = utf8ByteLength(content)
             AgentToolResult(
                 content = listOf(TextContent("Successfully wrote $byteLen bytes to $rawPath")),
@@ -792,9 +793,42 @@ public class GrepTool(
             null
         }
         val rawAsciiIgnoreCase = ignoreCase && rawLiteralNeedle != null
-        val rawNeedleMatcher = rawLiteralNeedle?.let { ByteNeedleMatcher(it, rawAsciiIgnoreCase) }
+        val regexPrefilterStrings: List<String>? = if (!effectiveLiteral) {
+            extractRegexPrefilterNeedles(pattern)
+        } else {
+            null
+        }
+        val rawPrefilterMatcher: BytePrefilter? = if (rawLiteralNeedle != null) {
+            SingleBytePrefilter(ByteNeedleMatcher(rawLiteralNeedle, rawAsciiIgnoreCase))
+        } else if (positioned != null && regexPrefilterStrings != null && regexPrefilterStrings.isNotEmpty()) {
+            val matchers = ArrayList<ByteNeedleMatcher>(regexPrefilterStrings.size)
+            var allValid = true
+            for (s in regexPrefilterStrings) {
+                val bytes = if (!ignoreCase) {
+                    s.encodeToByteArray()
+                } else if (s.all { it.code < 0x80 }) {
+                    ByteArray(s.length) { idx ->
+                        val c = s[idx].code
+                        (if (c in 'A'.code..'Z'.code) c + 32 else c).toByte()
+                    }
+                } else {
+                    allValid = false
+                    break
+                }
+                matchers.add(ByteNeedleMatcher(bytes, ignoreCase))
+            }
+            if (allValid && matchers.size == 1) {
+                SingleBytePrefilter(matchers[0])
+            } else if (allValid && matchers.size > 1) {
+                MultiBytePrefilter(matchers.toTypedArray())
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         // Lazily allocated per-worker scratch buffers reused across all 64-file batches
-        val workerHolders: Array<Array<ByteArray>?>? = if (rawNeedleMatcher != null) {
+        val workerHolders: Array<Array<ByteArray>?>? = if (rawPrefilterMatcher != null) {
             arrayOfNulls(GREP_PARALLEL_WORKERS)
         } else {
             null
@@ -832,7 +866,8 @@ public class GrepTool(
                         context = context,
                         remainingLimit = remaining,
                         positioned = positioned,
-                        rawNeedleMatcher = rawNeedleMatcher,
+                        rawNeedleMatcher = rawPrefilterMatcher,
+                        regexPrefilterStrings = regexPrefilterStrings,
                         scratchHolder = holder,
                     ),
                 )
@@ -843,7 +878,7 @@ public class GrepTool(
                     (0 until workerCount).map { shard ->
                         val from = (shard * batchSize) / workerCount
                         val to = ((shard + 1) * batchSize) / workerCount
-                        async(Dispatchers.Default) {
+                        async(ioDispatcher()) {
                             val holder = if (workerHolders != null) {
                                 workerHolders[shard] ?: arrayOf(ByteArray(16_384), ByteArray(16_384)).also { workerHolders[shard] = it }
                             } else {
@@ -865,7 +900,8 @@ public class GrepTool(
                                         context = context,
                                         remainingLimit = remaining,
                                         positioned = positioned,
-                                        rawNeedleMatcher = rawNeedleMatcher,
+                                        rawNeedleMatcher = rawPrefilterMatcher,
+                                        regexPrefilterStrings = regexPrefilterStrings,
                                         scratchHolder = holder,
                                     ),
                                 )
@@ -1051,7 +1087,8 @@ public class GrepTool(
         context: Int,
         remainingLimit: Int,
         positioned: PositionedFiles? = null,
-        rawNeedleMatcher: ByteNeedleMatcher? = null,
+        rawNeedleMatcher: BytePrefilter? = null,
+        regexPrefilterStrings: List<String>? = null,
         scratchHolder: Array<ByteArray>? = null,
     ): FileScanResult {
         if (fileSize > GREP_STREAM_THRESHOLD_BYTES) {
@@ -1096,6 +1133,16 @@ public class GrepTool(
                 return EMPTY_FILE_SCAN
             }
             if (hasBinaryNulPrefix(text)) return EMPTY_FILE_SCAN
+            if (regexPrefilterStrings != null && regexPrefilterStrings.isNotEmpty()) {
+                var anyHit = false
+                for (needle in regexPrefilterStrings) {
+                    if (text.indexOf(needle, ignoreCase = ignoreCase) >= 0) {
+                        anyHit = true
+                        break
+                    }
+                }
+                if (!anyHit) return EMPTY_FILE_SCAN
+            }
             text
         }
         // Normalize CRLF only when the regex pattern can observe line-end anchors or CR escapes,
@@ -1275,6 +1322,197 @@ public class GrepTool(
         return sb?.toString() ?: pattern
     }
 
+    /**
+     * Sound necessary-condition literal prefilter extractor for regex patterns (e.g.,
+     * `TODO|FIXME` -> `["TODO", "FIXME"]`, `fun\s+create\w+` -> `["create"]`).
+     * Every match of [pattern] MUST contain at least one returned literal; returns `null`
+     * conservatively whenever inline flags, backreferences, or unanchored branches are present.
+     */
+    private fun extractRegexPrefilterNeedles(pattern: String): List<String>? {
+        if (pattern.isEmpty() || "\\Q" in pattern) return null
+        var pIdx = pattern.indexOf("(?")
+        while (pIdx >= 0) {
+            if (pIdx + 2 >= pattern.length || pattern[pIdx + 2] != ':') return null
+            pIdx = pattern.indexOf("(?", pIdx + 2)
+        }
+
+        var core = pattern
+        while (core.length >= 2 && core.startsWith('(') && core.endsWith(')')) {
+            var depth = 0
+            var inClass = false
+            var escaped = false
+            var closesAtEnd = true
+            for (i in 0 until core.length - 1) {
+                val c = core[i]
+                if (escaped) {
+                    escaped = false
+                    continue
+                }
+                if (c == '\\') {
+                    escaped = true
+                    continue
+                }
+                if (inClass) {
+                    if (c == ']') inClass = false
+                    continue
+                }
+                when (c) {
+                    '[' -> inClass = true
+                    '(' -> depth++
+                    ')' -> {
+                        depth--
+                        if (depth == 0) {
+                            closesAtEnd = false
+                            break
+                        }
+                    }
+                }
+            }
+            if (!closesAtEnd || depth != 1) break
+            core = if (core.startsWith("(?:")) core.substring(3, core.length - 1) else core.substring(1, core.length - 1)
+        }
+
+        val branches = ArrayList<String>(4)
+        var depth = 0
+        var inClass = false
+        var escaped = false
+        var branchStart = 0
+        for (i in core.indices) {
+            val c = core[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (c == '\\') {
+                escaped = true
+                continue
+            }
+            if (inClass) {
+                if (c == ']') inClass = false
+                continue
+            }
+            when (c) {
+                '[' -> inClass = true
+                '(' -> depth++
+                ')' -> if (depth > 0) depth--
+                '|' -> if (depth == 0) {
+                    branches.add(core.substring(branchStart, i))
+                    branchStart = i + 1
+                    if (branches.size > 8) return null
+                }
+            }
+        }
+        branches.add(core.substring(branchStart))
+        if (branches.size > 8) return null
+
+        val needles = ArrayList<String>(branches.size)
+        for (br in branches) {
+            val best = extractLongestRequiredLiteral(br) ?: return null
+            if (best !in needles) needles.add(best)
+        }
+        return needles.ifEmpty { null }
+    }
+
+    private fun extractLongestRequiredLiteral(branch: String): String? {
+        var best = ""
+        val cur = StringBuilder()
+        fun flush() {
+            if (cur.length > best.length) best = cur.toString()
+            cur.setLength(0)
+        }
+        fun isOptionalQuantifierAt(pos: Int): Boolean {
+            if (pos >= branch.length) return false
+            return when (branch[pos]) {
+                '*', '?' -> true
+                '{' -> pos + 1 < branch.length && branch[pos + 1] == '0'
+                else -> false
+            }
+        }
+
+        var i = 0
+        val len = branch.length
+        while (i < len) {
+            val c = branch[i]
+            when (c) {
+                '[' -> {
+                    flush()
+                    i++
+                    if (i < len && branch[i] == '^') i++
+                    if (i < len && branch[i] == ']') i++
+                    while (i < len && branch[i] != ']') {
+                        if (branch[i] == '\\') i += 2 else i++
+                    }
+                    if (i < len) i++
+                }
+                '(' -> {
+                    flush()
+                    var d = 1
+                    var inC = false
+                    i++
+                    while (i < len && d > 0) {
+                        val ch = branch[i]
+                        if (ch == '\\') {
+                            i += 2
+                            continue
+                        }
+                        if (inC) {
+                            if (ch == ']') inC = false
+                        } else when (ch) {
+                            '[' -> inC = true
+                            '(' -> d++
+                            ')' -> d--
+                        }
+                        i++
+                    }
+                }
+                '.', '^', '$', '*', '+', '?', '{', '}', ')', ']', '|' -> {
+                    flush()
+                    i++
+                }
+                '\\' -> {
+                    if (i + 1 >= len) {
+                        flush()
+                        break
+                    }
+                    val next = branch[i + 1]
+                    val isSafeLit = when (next) {
+                        '.', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\', '/', '-', ':', '_', ' ' -> true
+                        else -> false
+                    }
+                    if (isSafeLit) {
+                        if (isOptionalQuantifierAt(i + 2)) {
+                            flush()
+                        } else {
+                            cur.append(next)
+                        }
+                        i += 2
+                    } else {
+                        flush()
+                        i += when (next) {
+                            'u' -> if (i + 5 < len) 6 else 2
+                            'x' -> if (i + 3 < len) 4 else 2
+                            'p', 'P' -> {
+                                val close = branch.indexOf('}', i + 2)
+                                if (close > i + 2) close - i + 1 else 2
+                            }
+                            else -> 2
+                        }
+                    }
+                }
+                else -> {
+                    if (isOptionalQuantifierAt(i + 1)) {
+                        flush()
+                    } else {
+                        cur.append(c)
+                    }
+                    i++
+                }
+            }
+        }
+        flush()
+        return best.takeIf { it.length >= 2 }
+    }
+
     private fun scanFileStreaming(
         absFile: String,
         relFile: String,
@@ -1372,7 +1610,7 @@ public class GrepTool(
         positioned: PositionedFiles,
         absFile: String,
         hintSize: Long,
-        matcher: ByteNeedleMatcher,
+        matcher: BytePrefilter,
         scratchHolder: Array<ByteArray>,
     ): Any? {
         val maxCap = GREP_STREAM_THRESHOLD_BYTES.toInt()
@@ -1428,11 +1666,11 @@ public class GrepTool(
     private fun streamingRawBytesPrefilter(
         positioned: PositionedFiles,
         absFile: String,
-        matcher: ByteNeedleMatcher,
+        matcher: BytePrefilter,
         scratchHolder: Array<ByteArray>,
     ): Boolean? {
         val readBuf = scratchHolder[0]
-        val overlap = (matcher.length - 1).coerceAtLeast(0)
+        val overlap = (matcher.maxLength - 1).coerceAtLeast(0)
         val neededWindow = overlap + readBuf.size
         var winBuf = scratchHolder[1]
         if (winBuf.size < neededWindow) {
@@ -1478,6 +1716,26 @@ public class GrepTool(
         }
         if (foundBinary) return false
         return foundMatch
+    }
+
+    private sealed interface BytePrefilter {
+        val maxLength: Int
+        fun contains(haystack: ByteArray, hayLen: Int): Boolean
+    }
+
+    private class SingleBytePrefilter(private val matcher: ByteNeedleMatcher) : BytePrefilter {
+        override val maxLength: Int get() = matcher.length
+        override fun contains(haystack: ByteArray, hayLen: Int): Boolean = matcher.contains(haystack, hayLen)
+    }
+
+    private class MultiBytePrefilter(private val matchers: Array<ByteNeedleMatcher>) : BytePrefilter {
+        override val maxLength: Int = matchers.maxOfOrNull { it.length } ?: 0
+        override fun contains(haystack: ByteArray, hayLen: Int): Boolean {
+            for (i in matchers.indices) {
+                if (matchers[i].contains(haystack, hayLen)) return true
+            }
+            return false
+        }
     }
 
     /**
@@ -1740,10 +1998,18 @@ public class FindTool(
             add("--color=never")
             if (clientSideMatcher != null) {
                 // fd < 10.5.1 on Windows has a known bug with --glob --full-path (sharkdp/fd#2067);
-                // stream files from fd (narrowed to literal dir prefix when possible) and match client-side.
+                // stream files from fd (narrowed to literal dir prefix and leaf extension when possible) and match client-side.
                 if (walkHint?.maxDepth != null) {
                     add("--max-depth")
                     add((walkHint.maxDepth + 1).toString())
+                }
+                val lastSlash = normPattern.lastIndexOf('/')
+                val leafPat = if (lastSlash >= 0) normPattern.substring(lastSlash + 1) else normPattern
+                if (leafPat.startsWith("*.") && leafPat.length > 2 &&
+                    '*' !in leafPat.substring(2) && '?' !in leafPat && '[' !in leafPat && '{' !in leafPat
+                ) {
+                    add("--extension")
+                    add(leafPat.substring(2))
                 }
                 add("--")
                 add("")
@@ -2365,11 +2631,31 @@ internal class CompiledGlob private constructor(
     }
 
     private class CompiledGlobBranch(
+        private val fastKind: Int,
+        private val fastA: String,
+        private val fastB: String,
         private val ops: IntArray,
         private val arg: IntArray,
         private val classes: Array<CharClassSpec>,
     ) {
         fun matches(text: String): Boolean {
+            when (fastKind) {
+                FAST_ANY_ALL -> return true
+                FAST_EXACT -> return text == fastA
+                FAST_STAR_SUFFIX_NOSLASH -> return text.endsWith(fastA) && text.indexOf('/') < 0
+                FAST_GLOBSTAR_STAR_SUFFIX -> return text.endsWith(fastA)
+                FAST_GLOBSTAR_EXACT_NAME -> {
+                    val len = fastA.length
+                    return text.endsWith(fastA) && (text.length == len || text[text.length - len - 1] == '/')
+                }
+                FAST_PREFIX_STAR_SUFFIX_NOSLASH -> {
+                    val minLen = fastA.length + fastB.length
+                    return text.length >= minLen &&
+                        text.startsWith(fastA) &&
+                        text.endsWith(fastB) &&
+                        text.indexOf('/', fastA.length) < 0
+                }
+            }
             val numStates = ops.size + 1
             var cur = BooleanArray(numStates)
             var next = BooleanArray(numStates)
@@ -2429,6 +2715,14 @@ internal class CompiledGlob private constructor(
     }
 
     companion object {
+        private const val FAST_NONE = 0
+        private const val FAST_ANY_ALL = 1
+        private const val FAST_EXACT = 2
+        private const val FAST_STAR_SUFFIX_NOSLASH = 3
+        private const val FAST_GLOBSTAR_STAR_SUFFIX = 4
+        private const val FAST_GLOBSTAR_EXACT_NAME = 5
+        private const val FAST_PREFIX_STAR_SUFFIX_NOSLASH = 6
+
         private const val OP_LITERAL = 1
         private const val OP_ANY_NO_SLASH = 2
         private const val OP_CHAR_CLASS = 3
@@ -2436,6 +2730,51 @@ internal class CompiledGlob private constructor(
         private const val OP_STAR_STAR = 5
         private const val OP_EPS_SPLIT_SKIP = 6
         private const val MAX_BRACE_BRANCHES = 64
+
+        private val EMPTY_INTS = IntArray(0)
+        private val EMPTY_CLASSES = emptyArray<CharClassSpec>()
+
+        private fun isPlainLiteralNoMeta(s: String): Boolean {
+            for (i in s.indices) {
+                val c = s[i]
+                if (c == '*' || c == '?' || c == '[') return false
+            }
+            return true
+        }
+
+        private fun tryCompileFastBranch(pat: String): CompiledGlobBranch? {
+            if (pat == "**" || pat == "**/*") {
+                return CompiledGlobBranch(FAST_ANY_ALL, "", "", EMPTY_INTS, EMPTY_INTS, EMPTY_CLASSES)
+            }
+            if (isPlainLiteralNoMeta(pat)) {
+                return CompiledGlobBranch(FAST_EXACT, pat, "", EMPTY_INTS, EMPTY_INTS, EMPTY_CLASSES)
+            }
+            if (pat.startsWith("**/*")) {
+                val suffix = pat.substring(4)
+                if ('/' !in suffix && isPlainLiteralNoMeta(suffix)) {
+                    return CompiledGlobBranch(FAST_GLOBSTAR_STAR_SUFFIX, suffix, "", EMPTY_INTS, EMPTY_INTS, EMPTY_CLASSES)
+                }
+            }
+            if (pat.startsWith("**/")) {
+                val name = pat.substring(3)
+                if (name.isNotEmpty() && '/' !in name && isPlainLiteralNoMeta(name)) {
+                    return CompiledGlobBranch(FAST_GLOBSTAR_EXACT_NAME, name, "", EMPTY_INTS, EMPTY_INTS, EMPTY_CLASSES)
+                }
+            }
+            if ('?' !in pat && '[' !in pat && '/' !in pat) {
+                val star = pat.indexOf('*')
+                if (star >= 0 && pat.indexOf('*', star + 1) < 0) {
+                    val prefix = pat.substring(0, star)
+                    val suffix = pat.substring(star + 1)
+                    return if (prefix.isEmpty()) {
+                        CompiledGlobBranch(FAST_STAR_SUFFIX_NOSLASH, suffix, "", EMPTY_INTS, EMPTY_INTS, EMPTY_CLASSES)
+                    } else {
+                        CompiledGlobBranch(FAST_PREFIX_STAR_SUFFIX_NOSLASH, prefix, suffix, EMPTY_INTS, EMPTY_INTS, EMPTY_CLASSES)
+                    }
+                }
+            }
+            return null
+        }
 
         fun compile(glob: String): CompiledGlob {
             val norm = glob.replace('\\', '/')
@@ -2475,6 +2814,7 @@ internal class CompiledGlob private constructor(
         }
 
         private fun compileBranch(pat: String): CompiledGlobBranch {
+            tryCompileFastBranch(pat)?.let { return it }
             val ops = ArrayList<Int>(pat.length + 4)
             val args = ArrayList<Int>(pat.length + 4)
             val classes = ArrayList<CharClassSpec>()
@@ -2534,7 +2874,7 @@ internal class CompiledGlob private constructor(
                     }
                 }
             }
-            return CompiledGlobBranch(ops.toIntArray(), args.toIntArray(), classes.toTypedArray())
+            return CompiledGlobBranch(FAST_NONE, "", "", ops.toIntArray(), args.toIntArray(), classes.toTypedArray())
         }
 
         private fun parseCharClass(inner: String): CharClassSpec? {

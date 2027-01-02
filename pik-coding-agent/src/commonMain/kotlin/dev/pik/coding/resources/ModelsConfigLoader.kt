@@ -71,6 +71,72 @@ private val BUILTIN_SECRET_ENV_VARS: Set<String> = setOf(
     "GOOGLE_VERTEX_API_KEY",
 )
 
+private val BLOCKED_PROJECT_ENV_SUFFIXES: Array<String> = arrayOf(
+    "_API_KEY",
+    "_SECRET_KEY",
+    "_ACCESS_KEY",
+    "_PRIVATE_KEY",
+    "_KEY",
+    "_SECRET",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_AUTH",
+    "_PAT",
+    "_COOKIE",
+)
+
+private val BLOCKED_PROJECT_ENV_PREFIXES: Array<String> = arrayOf(
+    "AWS_",
+    "GITHUB_",
+    "GH_",
+    "GITLAB_",
+    "NPM_",
+    "PYPI_",
+    "DOCKER_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "DEEPSEEK_",
+    "OPENROUTER_",
+    "GROQ_",
+    "XAI_",
+    "ZAI_",
+    "MISTRAL_",
+    "STRIPE_",
+    "SLACK_",
+    "SSH_",
+    "HF_",
+    "HUGGINGFACE_",
+)
+
+private val BLOCKED_PROJECT_ENV_EXACT: Set<String> = BUILTIN_SECRET_ENV_VARS + setOf(
+    "DATABASE_URL",
+    "REDIS_URL",
+    "PGPASSWORD",
+    "MYSQL_PWD",
+    "NPM_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "AWS_SESSION_TOKEN",
+)
+
+private fun isBlockedProjectSecretEnvVar(rawName: String): Boolean {
+    val upper = rawName.trim().uppercase()
+    if (upper in BLOCKED_PROJECT_ENV_EXACT) return true
+    for (p in BLOCKED_PROJECT_ENV_PREFIXES) {
+        if (upper.startsWith(p)) return true
+    }
+    for (s in BLOCKED_PROJECT_ENV_SUFFIXES) {
+        if (upper.endsWith(s)) return true
+    }
+    return false
+}
+
 private fun canonicalBuiltinProviderId(raw: String): String = when (val norm = raw.trim().lowercase()) {
     "gpt", "chatgpt" -> KnownProvider.OPENAI
     "codex", "chatgpt-codex" -> KnownProvider.OPENAI_CODEX
@@ -181,7 +247,7 @@ public object ModelsConfigLoader {
         val scopedApiKeyProviders = HashSet<String>()
         val diagnostics = mutableListOf<String>()
         val effectiveEnvLookup: (String) -> String? = if (isProjectScoped) {
-            { name -> if (name.uppercase() in BUILTIN_SECRET_ENV_VARS) null else envLookup(name) }
+            { name -> if (isBlockedProjectSecretEnvVar(name)) null else envLookup(name) }
         } else {
             envLookup
         }

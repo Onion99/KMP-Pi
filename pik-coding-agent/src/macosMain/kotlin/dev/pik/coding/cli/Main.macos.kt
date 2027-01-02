@@ -230,6 +230,9 @@ internal object MacOsCliHost : CliHost {
         readBoundedNativeStdinText(maxBytes, ::readMacOsStdinChunk)
     }
 
+    override fun registerShutdownHook(onShutdown: suspend () -> Unit): () -> Unit =
+        NativeShutdownRegistry.register(onShutdown)
+
     internal suspend fun readSecretLine(prompt: String): String? = withContext(Dispatchers.IO) {
         writeStderr(prompt)
         if (isatty(STDIN_FILENO) == 0) {

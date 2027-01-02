@@ -13,6 +13,7 @@ import dev.pik.coding.session.CustomMessageEntry
 import dev.pik.coding.session.ModelChangeEntry
 import dev.pik.coding.session.SessionMessageEntry
 import dev.pik.coding.session.SessionTreeNode
+import dev.pik.coding.session.SessionTreeSummaryNode
 import dev.pik.coding.session.ThinkingLevelChangeEntry
 import dev.pik.tui.components.SingleLineTextBuffer
 import dev.pik.tui.core.Component
@@ -24,17 +25,34 @@ import dev.pik.tui.util.stripAnsi
 import dev.pik.tui.util.truncateToWidth
 import dev.pik.tui.util.visibleWidth
 
-internal class SessionTreePicker(
-    roots: List<SessionTreeNode>,
+internal class SessionTreePicker private constructor(
     private val currentLeaf: String?,
     private val terminalRows: () -> Int,
     private val keybindings: KeybindingsManager,
     private val onSelect: (String) -> Unit,
     private val onCancel: () -> Unit,
+    initialRows: ArrayList<Row>,
 ) : Component {
+    internal constructor(
+        roots: List<SessionTreeNode>,
+        currentLeaf: String?,
+        terminalRows: () -> Int,
+        keybindings: KeybindingsManager,
+        onSelect: (String) -> Unit,
+        onCancel: () -> Unit,
+    ) : this(
+        currentLeaf = currentLeaf,
+        terminalRows = terminalRows,
+        keybindings = keybindings,
+        onSelect = onSelect,
+        onCancel = onCancel,
+        initialRows = buildRowsFromTree(roots),
+    )
+
     override val capturesViewportInput: Boolean = true
     private class Row(
-        val node: SessionTreeNode,
+        val entryId: String,
+        val hasChildren: Boolean,
         val parent: Int,
         val depth: Int,
         val last: Boolean,
@@ -45,8 +63,8 @@ internal class SessionTreePicker(
         val searchText: String,
     )
 
-    private val rows = ArrayList<Row>()
-    private var visibleRowIndices: IntArray = IntArray(0)
+    private val rows: ArrayList<Row> = initialRows
+    private var visibleRowIndices: IntArray = IntArray(rows.size) { it }
     private val queryBuf: SingleLineTextBuffer = SingleLineTextBuffer()
     private var selected = 0
     private var lastVisibleStart = 0
@@ -64,31 +82,6 @@ internal class SessionTreePicker(
     override fun invalidate() {
         cachedLines = null
     }
-
-    init {
-        val pending = ArrayDeque<TempRow>()
-        fun enqueue(nodes: List<SessionTreeNode>, parent: Int, depth: Int) {
-            for (i in nodes.indices.reversed()) {
-                pending.addLast(TempRow(nodes[i], parent, depth, i == nodes.lastIndex))
-            }
-        }
-        enqueue(roots, -1, 0)
-        while (pending.isNotEmpty()) {
-            val tmp = pending.removeLast()
-            val idx = rows.size
-            val cleanId = clean(tmp.node.entry.id, 64)
-            val cleanLabel = tmp.node.label?.let { "[" + clean(it, 32) + "] " }.orEmpty()
-            val cleanTs = clean(tmp.node.entry.timestamp, 32)
-            val previewText = buildPreview(tmp.node, 160)
-            val search = "${tmp.node.entry.id} ${tmp.node.label.orEmpty()} $previewText".lowercase()
-            rows.add(Row(tmp.node, tmp.parent, tmp.depth, tmp.last, cleanId, cleanLabel, cleanTs, previewText, search))
-            enqueue(tmp.node.children, idx, tmp.depth + 1)
-        }
-        visibleRowIndices = IntArray(rows.size) { it }
-        selected = 0
-    }
-
-    private class TempRow(val node: SessionTreeNode, val parent: Int, val depth: Int, val last: Boolean)
 
     private fun applyFilter(preserveSelectedRow: Boolean = false) {
         val prevRowIdx = if (preserveSelectedRow && visibleRowIndices.isNotEmpty()) {
@@ -134,7 +127,7 @@ internal class SessionTreePicker(
                         selected = target
                         cachedLines = null
                         if (wasSelected) {
-                            onSelect(rows[visibleRowIndices[target]].node.entry.id)
+                            onSelect(rows[visibleRowIndices[target]].entryId)
                         }
                         return true
                     }
@@ -188,7 +181,7 @@ internal class SessionTreePicker(
         val rowIndex = visibleRowIndices[selected.coerceIn(0, visibleRowIndices.lastIndex)]
         val row = rows[rowIndex]
         when {
-            "tui.select.confirm" in actions -> onSelect(row.node.entry.id)
+            "tui.select.confirm" in actions -> onSelect(row.entryId)
             "tui.select.up" in actions -> {
                 selected = if (selected == 0) visibleRowIndices.lastIndex else selected - 1
                 cachedLines = null
@@ -217,7 +210,7 @@ internal class SessionTreePicker(
                 selected = row.parent
                 cachedLines = null
             }
-            key == "right" && !hasQuery && row.node.children.isNotEmpty() -> {
+            key == "right" && !hasQuery && row.hasChildren -> {
                 selected = (rowIndex + 1).coerceAtMost(visibleRowIndices.lastIndex)
                 cachedLines = null
             }
@@ -277,7 +270,7 @@ internal class SessionTreePicker(
                 val row = rows[visibleRowIndices[v]]
                 val isSelected = v == safeSelected
                 val marker = if (isSelected) "→" else " "
-                val active = if (row.node.entry.id == currentLeaf) "*" else " "
+                val active = if (row.entryId == currentLeaf) "*" else " "
                 val branch = when {
                     row.depth == 0 -> ""
                     width < 36 -> if (row.last) "└ " else "├ "
@@ -313,7 +306,7 @@ internal class SessionTreePicker(
                 }
             }
             val row = rows[visibleRowIndices[safeSelected]]
-            val current = if (row.node.entry.id == currentLeaf) " ${S.currentTag}" else ""
+            val current = if (row.entryId == currentLeaf) " ${S.currentTag}" else ""
             val position = "  " + (safeSelected + 1) + "/" + visCount + current
             val timestamp = row.cleanTimestamp
             val date = if (width >= visibleWidth(position) + 2 + timestamp.length) timestamp else timestamp.take(10)
@@ -344,61 +337,126 @@ internal class SessionTreePicker(
         return (if (row.depth > 3) "… " else "") + parts.asReversed().joinToString("")
     }
 
-    private fun buildPreview(node: SessionTreeNode, width: Int): String = when (val entry = node.entry) {
-        is CustomEntry -> clean(entry.customType, width)
-        is CustomMessageEntry -> clean("${entry.customType}: ${extractTextPreview(entry.content, width)}", width)
-        is CompactionEntry -> clean("compaction (${entry.tokensBefore} tok): ${entry.summary}", width)
-        is BranchSummaryEntry -> clean("branch summary: ${entry.summary}", width)
-        is ModelChangeEntry -> clean("model ${entry.provider}/${entry.modelId}", width)
-        is ThinkingLevelChangeEntry -> clean("thinking ${entry.thinkingLevel}", width)
-        is SessionMessageEntry -> {
-            val message = entry.message
-            val user = message.asUserOrNull()
-            val asst = message.asAssistantOrNull()
-            val tr = message.asToolResultOrNull()
-            val body = when {
-                user != null -> extractTextPreview(user.content, width)
-                asst != null -> {
-                    val txt = extractTextPreview(asst.content, width)
-                    if (txt.isNotEmpty()) txt else {
-                        val toolNames = asst.content.filterIsInstance<ToolCall>().joinToString(",") { it.name }
-                        if (toolNames.isNotEmpty()) "[tools: $toolNames]" else ""
-                    }
-                }
-                tr != null -> {
-                    val status = if (tr.isError) "ERR" else "OK"
-                    val txt = extractTextPreview(tr.content, width)
-                    "${tr.toolName}($status) $txt"
-                }
-                else -> ""
-            }
-            clean("${message.role} $body", width)
-        }
-        else -> entry::class.simpleName?.removeSuffix("Entry").orEmpty()
-    }
-
-    private fun extractTextPreview(blocks: List<dev.pik.ai.model.ContentBlock>, limit: Int): String {
-        val sb = StringBuilder()
-        for (block in blocks) {
-            if (block is TextContent) {
-                val room = limit - sb.length
-                if (room <= 0) break
-                sb.append(block.text, 0, minOf(block.text.length, room))
-            }
-        }
-        return sb.toString()
-    }
-
-    private fun clean(value: String, limit: Int): String {
-        val end = minOf(limit, value.length)
-        val safeEnd = if (end > 0 && value[end - 1].isHighSurrogate()) end - 1 else end
-        val plain = stripAnsi(value.substring(0, safeEnd))
-        return buildString(plain.length) {
-            for (c in plain) append(if (c.isISOControl()) ' ' else c)
-        }
-    }
-
-    private companion object {
+    internal companion object {
         val NAV_KEYS = setOf("home", "end", "left", "right")
+
+        fun fromSummaries(
+            roots: List<SessionTreeSummaryNode>,
+            currentLeaf: String?,
+            terminalRows: () -> Int,
+            keybindings: KeybindingsManager,
+            onSelect: (String) -> Unit,
+            onCancel: () -> Unit,
+        ): SessionTreePicker = SessionTreePicker(
+            currentLeaf = currentLeaf,
+            terminalRows = terminalRows,
+            keybindings = keybindings,
+            onSelect = onSelect,
+            onCancel = onCancel,
+            initialRows = buildRowsFromSummaries(roots),
+        )
+
+        private class TempTreeRow(val node: SessionTreeNode, val parent: Int, val depth: Int, val last: Boolean)
+        private class TempSummaryRow(val node: SessionTreeSummaryNode, val parent: Int, val depth: Int, val last: Boolean)
+
+        private fun buildRowsFromTree(roots: List<SessionTreeNode>): ArrayList<Row> {
+            val out = ArrayList<Row>()
+            val pending = ArrayDeque<TempTreeRow>()
+            fun enqueue(nodes: List<SessionTreeNode>, parent: Int, depth: Int) {
+                for (i in nodes.indices.reversed()) {
+                    pending.addLast(TempTreeRow(nodes[i], parent, depth, i == nodes.lastIndex))
+                }
+            }
+            enqueue(roots, -1, 0)
+            while (pending.isNotEmpty()) {
+                val tmp = pending.removeLast()
+                val idx = out.size
+                val cleanId = clean(tmp.node.entry.id, 64)
+                val cleanLabel = tmp.node.label?.let { "[" + clean(it, 32) + "] " }.orEmpty()
+                val cleanTs = clean(tmp.node.entry.timestamp, 32)
+                val previewText = buildPreview(tmp.node, 160)
+                val search = "${tmp.node.entry.id} ${tmp.node.label.orEmpty()} $previewText".lowercase()
+                out.add(Row(tmp.node.entry.id, tmp.node.children.isNotEmpty(), tmp.parent, tmp.depth, tmp.last, cleanId, cleanLabel, cleanTs, previewText, search))
+                enqueue(tmp.node.children, idx, tmp.depth + 1)
+            }
+            return out
+        }
+
+        private fun buildRowsFromSummaries(roots: List<SessionTreeSummaryNode>): ArrayList<Row> {
+            val out = ArrayList<Row>()
+            val pending = ArrayDeque<TempSummaryRow>()
+            fun enqueue(nodes: List<SessionTreeSummaryNode>, parent: Int, depth: Int) {
+                for (i in nodes.indices.reversed()) {
+                    pending.addLast(TempSummaryRow(nodes[i], parent, depth, i == nodes.lastIndex))
+                }
+            }
+            enqueue(roots, -1, 0)
+            while (pending.isNotEmpty()) {
+                val tmp = pending.removeLast()
+                val idx = out.size
+                val cleanId = clean(tmp.node.id, 64)
+                val cleanLabel = tmp.node.label?.let { "[" + clean(it, 32) + "] " }.orEmpty()
+                val cleanTs = clean(tmp.node.timestamp, 32)
+                val previewText = clean(tmp.node.preview, 160)
+                val search = "${tmp.node.id} ${tmp.node.label.orEmpty()} $previewText".lowercase()
+                out.add(Row(tmp.node.id, tmp.node.children.isNotEmpty(), tmp.parent, tmp.depth, tmp.last, cleanId, cleanLabel, cleanTs, previewText, search))
+                enqueue(tmp.node.children, idx, tmp.depth + 1)
+            }
+            return out
+        }
+
+        private fun buildPreview(node: SessionTreeNode, width: Int): String = when (val entry = node.entry) {
+            is CustomEntry -> clean(entry.customType, width)
+            is CustomMessageEntry -> clean("${entry.customType}: ${extractTextPreview(entry.content, width)}", width)
+            is CompactionEntry -> clean("compaction (${entry.tokensBefore} tok): ${entry.summary}", width)
+            is BranchSummaryEntry -> clean("branch summary: ${entry.summary}", width)
+            is ModelChangeEntry -> clean("model ${entry.provider}/${entry.modelId}", width)
+            is ThinkingLevelChangeEntry -> clean("thinking ${entry.thinkingLevel}", width)
+            is SessionMessageEntry -> {
+                val message = entry.message
+                val user = message.asUserOrNull()
+                val asst = message.asAssistantOrNull()
+                val tr = message.asToolResultOrNull()
+                val body = when {
+                    user != null -> extractTextPreview(user.content, width)
+                    asst != null -> {
+                        val txt = extractTextPreview(asst.content, width)
+                        if (txt.isNotEmpty()) txt else {
+                            val toolNames = asst.content.filterIsInstance<ToolCall>().joinToString(",") { it.name }
+                            if (toolNames.isNotEmpty()) "[tools: $toolNames]" else ""
+                        }
+                    }
+                    tr != null -> {
+                        val status = if (tr.isError) "ERR" else "OK"
+                        val txt = extractTextPreview(tr.content, width)
+                        "${tr.toolName}($status) $txt"
+                    }
+                    else -> ""
+                }
+                clean("${message.role} $body", width)
+            }
+            else -> entry::class.simpleName?.removeSuffix("Entry").orEmpty()
+        }
+
+        private fun extractTextPreview(blocks: List<dev.pik.ai.model.ContentBlock>, limit: Int): String {
+            val sb = StringBuilder()
+            for (block in blocks) {
+                if (block is TextContent) {
+                    val room = limit - sb.length
+                    if (room <= 0) break
+                    sb.append(block.text, 0, minOf(block.text.length, room))
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun clean(value: String, limit: Int): String {
+            val end = minOf(limit, value.length)
+            val safeEnd = if (end > 0 && value[end - 1].isHighSurrogate()) end - 1 else end
+            val plain = stripAnsi(value.substring(0, safeEnd))
+            return buildString(plain.length) {
+                for (c in plain) append(if (c.isISOControl()) ' ' else c)
+            }
+        }
     }
 }

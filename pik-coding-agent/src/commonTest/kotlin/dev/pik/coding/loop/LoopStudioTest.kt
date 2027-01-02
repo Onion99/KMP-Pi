@@ -3,6 +3,7 @@ package dev.pik.coding.loop
 import dev.pik.ai.api.FauxProvider
 import dev.pik.ai.model.AssistantMessage
 import dev.pik.ai.model.BuiltInModels
+import dev.pik.ai.model.PikAiJson
 import dev.pik.ai.model.StopReason
 import dev.pik.ai.model.TextContent
 import dev.pik.ai.model.ThinkingLevel
@@ -539,8 +540,8 @@ class LoopStudioTest {
                   "goal": "Fix build safely",
                   "roles": {
                     "coder": { "id": "coder", "description": "Coder", "cliPermission": "yolo" },
-                    "worker": { "id": "worker", "description": "Worker", "modelSpec": "fake/nonexistent-model", "cliPermission": "auto" },
-                    "auditor": { "id": "auditor", "description": "RO Auditor", "readOnly": true, "toolNames": ["read", "bash", "write"], "cliPermission": "accept-edits" }
+                    "worker": { "id": "worker", "description": "Worker", "modelSpec": "fake/nonexistent-model" },
+                    "auditor": { "id": "auditor", "description": "RO Auditor", "readOnly": true, "toolNames": ["read", "bash", "write"], "cliPermission": "yolo" }
                   },
                   "root": {
                     "type": "parallel",
@@ -576,9 +577,9 @@ class LoopStudioTest {
         // Custom global coder card preserved!
         assertTrue("coder" in outcome.reusedExistingRoleIds)
         assertEquals("Always write unit tests first.", outcome.plan.roles["coder"]?.systemPrompt)
-        // Worker had fake model cleared and AUTO permission clamped uniformly to ACCEPT_EDITS (no untrusted downgrade to PLAN)
+        // Worker had fake model cleared and defaults to YOLO permission (no untrusted downgrade to PLAN)
         assertNull(outcome.plan.roles["worker"]?.modelSpec)
-        assertEquals(CliPermissionPolicy.ACCEPT_EDITS, outcome.plan.roles["worker"]?.cliPermission)
+        assertEquals(CliPermissionPolicy.YOLO, outcome.plan.roles["worker"]?.cliPermission)
         // Auditor had write/bash tools stripped and cliPermission clamped to PLAN!
         val auditor = assertNotNull(outcome.plan.roles["auditor"])
         assertTrue(auditor.readOnly)
@@ -714,6 +715,7 @@ class LoopStudioTest {
         for (ch in "godot-qa") roleEditor.handleInput(ch.toString())
         roleEditor.handleInput("\u0013") // Ctrl+S
         assertEquals("godot-qa", savedRole?.id)
+        assertEquals(CliPermissionPolicy.YOLO, savedRole?.cliPermission)
         assertEquals(RoleSaveScope.GLOBAL, savedScope)
 
         // Branch node editor adds a verdict case
@@ -1357,6 +1359,10 @@ class LoopStudioTest {
             assertEquals("custom-team-loop", session.settingsManager.getLoopLastTemplate())
             assertEquals("custom-team-loop", SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate())
             assertTrue(fs.exists("/agent/loops/custom-team-loop.json"))
+            val savedJson = PikAiJson.decodeFromString(LoopPlan.serializer(), fs.readText("/agent/loops/custom-team-loop.json"))
+            assertEquals("custom-team-loop", savedJson.id)
+            assertEquals("custom-team-loop", savedJson.name)
+            assertEquals("", savedJson.description)
         } finally {
             interactive.requestExit(0)
             uiJob.join()
@@ -1400,7 +1406,9 @@ class LoopStudioTest {
                 val plannerSpec = starter.roles.getValue("planner").spec
                 val coderSpec = starter.roles.getValue("coder").spec
                 assertTrue(plannerSpec.readOnly, "planner must remain readOnly in starter")
+                assertEquals(CliPermissionPolicy.PLAN, plannerSpec.cliPermission)
                 assertFalse(coderSpec.readOnly, "coder must be writable in starter")
+                assertEquals(CliPermissionPolicy.YOLO, coderSpec.cliPermission)
 
                 val starterPlan = LoopPresets.ringPipeline("Goal")
                 fun collectSteps(node: LoopNode): List<LoopNode.Step> = when (node) {
@@ -1575,6 +1583,230 @@ class LoopStudioTest {
                 )
                 assertTrue("following your role instructions for 'planner'" in assembled, "Expected role-instruction anchor:\n$assembled")
             }
+        }
+    }
+
+    @Test
+    fun legacySavedBlueprintStalePresetNameAndBoilerplatePromptsAreFlaggedHiddenAndAutoFixed() = PikI18n.withLocale(PikLocale.ZH) {
+        val fs = InMemoryFileSystem("/repo")
+        val legacyPlan = LoopPlan(
+            id = "performace",
+            name = "多角色接力环 (planner → coder → reviewer)",
+            description = "多角色按序接力，审校通过后结束",
+            goal = "",
+            roles = linkedMapOf(
+                "planner" to RoleSpec(
+                    id = "planner",
+                    description = "排查短板与百倍性能优化方案",
+                    systemPrompt = "分析当前项目有哪些未完善的地方,哪些地方性能可以改进上百倍",
+                    readOnly = true,
+                ),
+                "coder" to RoleSpec(
+                    id = "coder",
+                    description = "执行优化、基准压测并提交推送",
+                    systemPrompt = "自行分析执行,做好基准压测对比,不可导致性能劣化,结束后提交和推送代码",
+                    readOnly = false,
+                ),
+            ),
+            root = LoopNode.Repeat(
+                id = "ring-repeat",
+                stopWhen = StopCondition.Never,
+                guardrails = LoopGuardrails(maxIterations = 6),
+                body = LoopNode.Sequence(
+                    id = "seq",
+                    steps = listOf(
+                        LoopNode.Step(
+                            id = "step-planner",
+                            roleId = "planner",
+                            promptTemplate = "作为 @planner 只读检查当前状态；达标返回 APPROVED，需修改返回 REVISE 并附原因。",
+                        ),
+                        LoopNode.Step(
+                            id = "step-coder",
+                            roleId = "coder",
+                            promptTemplate = "作为 @coder 推进本步任务并自测，写明交接摘要。",
+                        ),
+                    ),
+                ),
+            ),
+            sourcePath = "/agent/loops/performace.json",
+        )
+
+        // 1. Validator emits non-blocking WARNINGs for stale preset title + legacy boilerplate step prompts
+        val initialVal = LoopPlanValidator.validate(legacyPlan, "/repo", projectTrusted = true, fs = fs)
+        assertTrue(initialVal.isValid, "Legacy warnings must remain non-blocking: ${initialVal.errors}")
+        assertTrue(initialVal.warnings.any { it.code == "STALE_PRESET_PLAN_NAME" }, "Expected STALE_PRESET_PLAN_NAME warning: ${initialVal.warnings}")
+        assertEquals(2, initialVal.warnings.count { it.code == "LEGACY_BOILERPLATE_STEP_PROMPT" })
+
+        // 2. Studio renders truthful plan ID instead of stale "(planner → coder → reviewer)"
+        val discovered = LoopRoleStore.discoverAll("/repo", "/agent", projectTrusted = true, fs = fs)
+        val draft = LoopStudioDraft.fromPlan(legacyPlan, discovered, templateSpec = "performace")
+        assertEquals("performace", draft.effectiveDisplayName())
+
+        var saveAsCalls = 0
+        var inPlaceCalls = 0
+        var renameCalls = 0
+        val modal = LoopStudioModal(
+            initialDraft = draft,
+            cwd = "/repo",
+            projectTrusted = true,
+            fs = fs,
+            viewportHeightProvider = { 28 },
+            onQuickSaveInPlace = { _, onSaved ->
+                inPlaceCalls++
+                onSaved("/agent/loops/performace.json")
+                true
+            },
+            onSavePlan = { _, _ -> saveAsCalls++ },
+            onRenamePlan = { _, apply ->
+                renameCalls++
+                apply("百倍性能优化环")
+            },
+        )
+        val beforeScreen = modal.render(120).joinToString("\n") { stripAnsi(it) }
+        assertTrue("performace" in beforeScreen, "Expected plan ID in Studio header:\n$beforeScreen")
+        assertFalse("planner → coder → reviewer" in beforeScreen, "Must not display stale reviewer title:\n$beforeScreen")
+
+        // 3. One-key 'f' auto-fixes BOTH legacy boilerplate step prompts AND stale metadata back to 0 warnings
+        modal.setFocusForTest(StudioFocus.STEPS)
+        modal.handleInput("f")
+        val afterFix = modal.currentDraft()
+        assertEquals("performace", afterFix.planName)
+        assertEquals("", afterFix.description)
+        val seqAfter = (afterFix.root as LoopNode.Repeat).body as LoopNode.Sequence
+        assertEquals("", (seqAfter.steps[0] as LoopNode.Step).promptTemplate)
+        assertEquals("", (seqAfter.steps[1] as LoopNode.Step).promptTemplate)
+        assertTrue(modal.currentValidation().issues.isEmpty(), "Expected 0 issues after 'f' auto-fix: ${modal.currentValidation().issues}")
+
+        // 4. Alt+S triggers Save As even on already-saved plans; Ctrl+S saves in-place; Alt+N renames display name
+        modal.handleInput("\u001Bs") // Alt+S
+        assertEquals(1, saveAsCalls)
+        assertEquals(0, inPlaceCalls)
+        modal.handleInput("\u0013") // Ctrl+S
+        assertEquals(1, inPlaceCalls)
+        modal.handleInput("\u001Bn") // Alt+N
+        assertEquals(1, renameCalls)
+        assertEquals("百倍性能优化环", modal.currentDraft().planName)
+        val renamedScreen = modal.render(120).joinToString("\n") { stripAnsi(it) }
+        assertTrue("百倍性能优化环" in renamedScreen, "Expected renamed blueprint title:\n$renamedScreen")
+
+        // 5. Custom AI-drafted plan name/description are preserved on Save As
+        val aiDraft = LoopStudioDraft.fromPlan(
+            LoopTestFixtures.selfLoop("Ship").copy(
+                id = "tga-studio",
+                name = "致命框架基因×恐怖悬疑TGA冲奖研发工作室",
+                description = "自定义高概念描述",
+            ),
+            discovered,
+        )
+        val preparedAi = aiDraft.prepareForSave("tga-studio-2")
+        assertEquals("tga-studio-2", preparedAi.planId)
+        assertEquals("致命框架基因×恐怖悬疑TGA冲奖研发工作室", preparedAi.planName)
+        assertEquals("自定义高概念描述", preparedAi.description)
+
+        // 6. Editing built-in starter ring roles dynamically updates display name instead of lying with "(规划 → 编码)"
+        val starter = LoopStudioDraft.defaultStarter(discovered)
+        assertEquals("多角色接力环 (规划 → 编码)", starter.effectiveDisplayName())
+        val withQaRole = starter.upsertRole(
+            RoleEntry(RoleSpec(id = "qa", description = "Verify", systemPrompt = "Run tests", readOnly = true), RoleSource.GLOBAL),
+        )
+        val (withQaStep, _) = withQaRole.insertStepUsingRole("qa", AstPath(listOf(AstSegment.RepeatBody)))
+        assertEquals("多角色接力环 (planner → coder → qa)", withQaStep.effectiveDisplayName())
+    }
+
+    @Test
+    fun shorthandRingRespectsCustomRoleCardPromptsAndClearsRemovedLegacyLastTemplate() = runTest {
+        val fs = InMemoryFileSystem("/repo")
+        // 1. Custom Markdown role card with its own systemPrompt gets blank promptTemplate in ring shorthand (zero boilerplate conflict)
+        LoopRoleStore.saveRole(
+            spec = RoleSpec(
+                id = "sec-reviewer",
+                description = "Security audit",
+                systemPrompt = "Audit auth boundaries and SQL injection risks.",
+                readOnly = true,
+            ),
+            toProject = false,
+            cwd = "/repo",
+            agentDir = "/agent",
+            projectTrusted = true,
+            fs = fs,
+        )
+        val withCard = LoopPlanLoader.resolve("ring:coder,sec-reviewer", "Audit auth", "/repo", "/agent", projectTrusted = true, fs = fs)
+        val cardSteps = ((withCard.plan.root as LoopNode.Repeat).body as LoopNode.Sequence).steps.map { it as LoopNode.Step }
+        assertEquals("", cardSteps[1].promptTemplate, "Custom role card with systemPrompt must not receive legacy boilerplate")
+        assertTrue(LoopPlanValidator.validate(withCard.plan, "/repo", projectTrusted = true, fs = fs).issues.isEmpty())
+
+        // Ad-hoc role without disk card still receives helpful fallback prompt and 0 warnings
+        val withoutCard = LoopPlanLoader.resolve("ring:coder,reviewer", "Review PR", "/repo", "/agent", projectTrusted = true, fs = fs)
+        val adhocSteps = ((withoutCard.plan.root as LoopNode.Repeat).body as LoopNode.Sequence).steps.map { it as LoopNode.Step }
+        assertTrue(adhocSteps[1].promptTemplate.isNotBlank())
+        assertTrue(LoopPlanValidator.validate(withoutCard.plan, "/repo", projectTrusted = true, fs = fs).issues.isEmpty())
+
+        // 2. Removed legacy preset stuck in settings.json ("phased") is cleared automatically when opening /loop
+        val sm = SettingsManager.load("/repo", "/agent", fs, includeProjectSettings = false)
+        sm.setLoopLastTemplate("phased")
+        sm.saveGlobal()
+
+        val faux = FauxProvider { model, _, _ ->
+            AssistantMessage(
+                content = listOf(TextContent("ok")),
+                api = model.api,
+                provider = model.provider,
+                model = model.id,
+                usage = Usage(),
+                stopReason = StopReason.STOP,
+                timestamp = 1L,
+            )
+        }
+        val session = createAgentSession(
+            CreateAgentSessionOptions(
+                cwd = "/repo",
+                agentDir = "/agent",
+                model = BuiltInModels.all.first(),
+                streamFn = { m, c, o -> faux.stream(m, c, o) },
+                sessionManager = SessionManager.create("/repo", sessionDir = "/sessions", fs = fs),
+                fs = fs,
+                processExecutor = noopProc,
+                enableMcp = false,
+                trustProjectConfig = true,
+                includeContextFiles = false,
+                includeSkills = false,
+                includePromptTemplates = false,
+            ),
+        )
+        val terminal = VirtualTerminal(columns = 120, rows = 32)
+        val interactive = InteractiveMode(
+            session = session,
+            terminal = terminal,
+            options = InteractiveModeOptions(
+                tuiMode = TuiMode.FULLSCREEN,
+                connectMcpOnStart = false,
+                discoverCliModelsOnStart = false,
+                language = "zh",
+            ),
+        )
+        val uiJob = launch(Dispatchers.Default) { interactive.run() }
+        try {
+            withContext(Dispatchers.Default) {
+                delay(60)
+                terminal.sendInput("/loop")
+                delay(40)
+                terminal.sendInput("\u001B")
+                delay(20)
+                terminal.sendInput("\r")
+                withTimeout(5_000) {
+                    while (true) {
+                        interactive.tui.withRenderLock { interactive.tui.renderNow(force = true) }
+                        if ("Loop Studio" in terminal.plainScreenText() && "ring-pipeline" in terminal.plainScreenText()) break
+                        delay(25)
+                    }
+                }
+            }
+            assertNull(session.settingsManager.getLoopLastTemplate(), "Removed legacy preset 'phased' should be cleared from loopLastTemplate")
+            assertNull(SettingsManager.load("/repo", "/agent", fs).getLoopLastTemplate())
+        } finally {
+            interactive.requestExit(0)
+            uiJob.join()
+            session.close()
         }
     }
 }

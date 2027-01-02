@@ -28,6 +28,7 @@ import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.ref.createCleaner
 
 internal actual fun createNativeHttpClient(): HttpClient = HttpClient(Darwin) {
+    followRedirects = false
     install(HttpTimeout) {
         requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
         socketTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS

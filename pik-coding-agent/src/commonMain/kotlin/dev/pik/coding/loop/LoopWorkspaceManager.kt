@@ -7,9 +7,12 @@ import dev.pik.coding.platform.ProcessExecutor
 import dev.pik.coding.platform.positionedFiles
 import dev.pik.coding.platform.ProcessResult
 import dev.pik.coding.platform.isWindowsPlatform
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 public data class AllocatedWorkspace(
     val trackId: String,
@@ -194,11 +197,19 @@ public class LoopWorkspaceManager(
     public suspend fun <T> withWriteLockIfNeeded(serialized: Boolean, block: suspend () -> T): T =
         if (serialized) serializeWriteMutex.withLock { block() } else block()
 
+    private suspend fun <T> runNonFatal(block: suspend () -> T): T? = try {
+        block()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        null
+    }
+
     public suspend fun detectHeadCommit(cwd: String = baseCwd): String? {
         if (!hasGitMarker(cwd)) return null
-        val rev = runCatching {
+        val rev = runNonFatal {
             execGit(cwd, 10_000L, "rev-parse", "HEAD")
-        }.getOrNull() ?: return null
+        } ?: return null
         return if (rev.exitCode == 0) rev.output.trim().takeIf { it.isNotEmpty() } else null
     }
 
@@ -218,52 +229,73 @@ public class LoopWorkspaceManager(
         val effectiveBase = parentWorkspace?.effectiveCwd ?: baseCwd
         val parentReadOnly = parentWorkspace?.readOnly == true
         val allocated = LinkedHashMap<String, AllocatedWorkspace>(branches.size)
+        val newlyCreatedWorktrees = mutableListOf<AllocatedWorkspace>()
         val nonFollow = branches.filter { it.workspace !is WorkspaceBinding.FollowTrack }
 
-        for (branch in nonFollow) {
-            val effectiveBinding = branch.workspace ?: when {
-                parentReadOnly -> WorkspaceBinding.ReadOnlyCwd
-                policy == ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK -> WorkspaceBinding.GitWorktree()
-                else -> WorkspaceBinding.SharedCwd
-            }
-            allocated[branch.trackId] = allocateSingle(
-                trackId = branch.trackId,
-                binding = effectiveBinding,
-                existing = existingBindings[branch.trackId],
-                anchorCwd = effectiveBase,
-                forceReadOnly = parentReadOnly,
-                siblingWorkspaces = allocated,
-            )
-        }
-        val pendingFollow = branches.filter { it.workspace is WorkspaceBinding.FollowTrack }.toMutableList()
-        while (pendingFollow.isNotEmpty()) {
-            var progressed = false
-            val iter = pendingFollow.iterator()
-            while (iter.hasNext()) {
-                val branch = iter.next()
-                val binding = branch.workspace as WorkspaceBinding.FollowTrack
-                val target = allocated[binding.targetTrackId] ?: continue
-                allocated[branch.trackId] = AllocatedWorkspace(
-                    trackId = branch.trackId,
-                    effectiveCwd = target.effectiveCwd,
-                    readOnly = parentReadOnly || binding.readOnly || target.readOnly,
-                    isWorktree = false,
-                    branchName = target.branchName,
-                    baseCommitSha = target.baseCommitSha,
-                    followTargetTrackId = binding.targetTrackId,
-                )
-                iter.remove()
-                progressed = true
-            }
-            if (!progressed) {
-                val unresolved = pendingFollow.joinToString(", ") { b ->
-                    val target = (b.workspace as WorkspaceBinding.FollowTrack).targetTrackId
-                    "'${b.trackId}' -> '$target'"
+        try {
+            for (branch in nonFollow) {
+                val effectiveBinding = branch.workspace ?: when {
+                    parentReadOnly -> WorkspaceBinding.ReadOnlyCwd
+                    policy == ParallelWorkspacePolicy.GIT_WORKTREE_PER_TRACK -> WorkspaceBinding.GitWorktree()
+                    else -> WorkspaceBinding.SharedCwd
                 }
-                throw IllegalStateException("Unresolvable or cyclic FollowTrack workspace bindings: $unresolved")
+                val existing = existingBindings[branch.trackId]
+                val ws = allocateSingle(
+                    trackId = branch.trackId,
+                    binding = effectiveBinding,
+                    existing = existing,
+                    anchorCwd = effectiveBase,
+                    forceReadOnly = parentReadOnly,
+                    siblingWorkspaces = allocated,
+                )
+                allocated[branch.trackId] = ws
+                if (ws.isWorktree && (existing == null || existing.effectiveCwd != ws.effectiveCwd)) {
+                    newlyCreatedWorktrees += ws
+                }
             }
+            val pendingFollow = branches.filter { it.workspace is WorkspaceBinding.FollowTrack }.toMutableList()
+            while (pendingFollow.isNotEmpty()) {
+                var progressed = false
+                val iter = pendingFollow.iterator()
+                while (iter.hasNext()) {
+                    val branch = iter.next()
+                    val binding = branch.workspace as WorkspaceBinding.FollowTrack
+                    val target = allocated[binding.targetTrackId] ?: continue
+                    allocated[branch.trackId] = AllocatedWorkspace(
+                        trackId = branch.trackId,
+                        effectiveCwd = target.effectiveCwd,
+                        readOnly = parentReadOnly || binding.readOnly || target.readOnly,
+                        isWorktree = false,
+                        branchName = target.branchName,
+                        baseCommitSha = target.baseCommitSha,
+                        followTargetTrackId = binding.targetTrackId,
+                    )
+                    iter.remove()
+                    progressed = true
+                }
+                if (!progressed) {
+                    val unresolved = pendingFollow.joinToString(", ") { b ->
+                        val target = (b.workspace as WorkspaceBinding.FollowTrack).targetTrackId
+                        "'${b.trackId}' -> '$target'"
+                    }
+                    throw IllegalStateException("Unresolvable or cyclic FollowTrack workspace bindings: $unresolved")
+                }
+            }
+            return allocated
+        } catch (t: Throwable) {
+            if (newlyCreatedWorktrees.isNotEmpty()) {
+                withContext(NonCancellable) {
+                    for (ws in newlyCreatedWorktrees) {
+                        val repo = ws.repoCwd ?: baseCwd
+                        runCatching { removeWorktreeWithRetry(ws.effectiveCwd, repo) }
+                        ws.branchName?.takeIf { it.isNotBlank() }?.let { br ->
+                            runCatching { execGit(repo, 15_000L, "branch", "-D", br) }
+                        }
+                    }
+                }
+            }
+            throw t
         }
-        return allocated
     }
 
     public suspend fun allocateSingle(
@@ -318,10 +350,10 @@ public class LoopWorkspaceManager(
             existing.baseCommitSha?.takeIf { it.isNotBlank() }?.let { sha ->
                 require(LoopPlanValidator.isSafeGitRef(sha)) { "Unsafe resumed git baseCommitSha: $sha" }
             }
-            val resumedBaseSha = existing.baseCommitSha ?: runCatching {
+            val resumedBaseSha = existing.baseCommitSha ?: runNonFatal {
                 execGit(existing.effectiveCwd, 15_000L, "merge-base", "HEAD", binding.baseRef)
                     .takeIf { it.exitCode == 0 }?.output?.trim()?.takeIf { it.isNotEmpty() }
-            }.getOrNull()
+            }
             resumedBaseSha?.let { sha ->
                 require(LoopPlanValidator.isSafeGitRef(sha)) { "Resolved unsafe resumed baseCommitSha: $sha" }
             }
@@ -359,9 +391,9 @@ public class LoopWorkspaceManager(
 
         val addRes = execGit(repoCwd, 60_000L, "worktree", "add", "-b", branchName, worktreeDir, baseSha)
         if (addRes.exitCode != 0) {
-            val isMergedAncestor = runCatching {
+            val isMergedAncestor = runNonFatal {
                 execGit(repoCwd, 15_000L, "merge-base", "--is-ancestor", branchName, baseSha).exitCode == 0
-            }.getOrDefault(false)
+            } ?: false
             val recoveredRes = if (isMergedAncestor && !fs.exists(worktreeDir)) {
                 execGit(repoCwd, 60_000L, "worktree", "add", "-B", branchName, worktreeDir, baseSha)
             } else {
@@ -517,11 +549,14 @@ public class LoopWorkspaceManager(
         }
 
         if (succeeded && workspace.cleanupOnSuccess && !conflict) {
-            val dirty = execGit(workspace.effectiveCwd, 10_000L, "status", "--porcelain")
-            if (dirty.exitCode == 0 && dirty.output.isBlank()) {
+            val allowCleanup = workspace.mergePolicy == WorktreeMergePolicy.EXPORT_PATCH_TO_BLACKBOARD || run {
+                val dirty = execGit(workspace.effectiveCwd, 10_000L, "status", "--porcelain")
+                dirty.exitCode == 0 && dirty.output.isBlank()
+            }
+            if (allowCleanup) {
                 removeWorktreeWithRetry(workspace.effectiveCwd, targetRepoCwd)
                 if (merged && !branch.isNullOrBlank()) {
-                    runCatching { execGit(targetRepoCwd, 15_000L, "branch", "-d", branch) }
+                    runNonFatal { execGit(targetRepoCwd, 15_000L, "branch", "-d", branch) }
                 }
             }
         }
@@ -616,13 +651,13 @@ public class LoopWorkspaceManager(
         }
         if (!LoopPlanValidator.isSafeGitRef(postHeadOid)) return
         val hasValidPre = !preHeadOid.isNullOrBlank() && LoopPlanValidator.isSafeGitRef(preHeadOid)
-        val res = runCatching {
+        val res = runNonFatal {
             if (hasValidPre) {
                 execGit(effectiveCwd, 5_000L, "log", "--stat", "--oneline", "--no-color", "-n", "5", "$preHeadOid..$postHeadOid")
             } else {
                 execGit(effectiveCwd, 5_000L, "show", "--stat", "--oneline", "--no-color", "-n", "1", postHeadOid)
             }
-        }.getOrNull() ?: return
+        } ?: return
         if (res.exitCode != 0) return
         val trimmed = res.output.trim()
         if (trimmed.isEmpty()) return
@@ -678,9 +713,9 @@ public class LoopWorkspaceManager(
         var workingSummary: String? = null
         val diffStatFiles = mutableListOf<String>()
         if (postMap.isNotEmpty() && hasGitMarker(effectiveCwd)) {
-            val diffStatRes = runCatching {
+            val diffStatRes = runNonFatal {
                 execGit(effectiveCwd, 5_000L, "diff", "--stat", "--no-color", "HEAD")
-            }.getOrNull()
+            }
             val statOut = diffStatRes?.takeIf { it.exitCode == 0 }?.output?.trim().orEmpty()
             if (statOut.isNotEmpty()) {
                 diffStatFiles += extractFilesFromGitStat(statOut)
@@ -769,9 +804,9 @@ public class LoopWorkspaceManager(
         isReadOnly: Boolean,
     ): Pair<String, String> {
         if (isReadOnly || !hasGitMarker(effectiveCwd)) return "" to ""
-        val statusRes = runCatching {
+        val statusRes = runNonFatal {
             execGit(effectiveCwd, 5_000L, "status", "--porcelain=v2", "--branch")
-        }.getOrNull() ?: return "" to ""
+        } ?: return "" to ""
         if (statusRes.exitCode != 0) return "" to ""
         val parsed = parsePorcelainV2(statusRes.output)
         gitCacheLock.withLock {
@@ -797,7 +832,7 @@ public class LoopWorkspaceManager(
         latestAckedMailSeq: Long,
         blackboardVersionSum: Long,
     ): String {
-        val normalizedSummary = outcome.summary.trim().lowercase().replace(Regex("\\s+"), " ").take(512)
+        val normalizedSummary = outcome.summary.trim().lowercase().replace(WHITESPACE_REGEX, " ").take(512)
         val raw = if (isReadOnly) {
             "ro|${outcome.verdict}|$normalizedSummary|$latestAckedMailSeq|$blackboardVersionSum"
         } else {
@@ -841,9 +876,9 @@ public class LoopWorkspaceManager(
             if (cached != null) return cached
         }
         if (!hasGitMarker(effectiveCwd)) return null
-        val status = runCatching {
+        val status = runNonFatal {
             execGit(effectiveCwd, 5_000L, "status", "--porcelain=v2", "--branch")
-        }.getOrNull() ?: return null
+        } ?: return null
         if (status.exitCode != 0) return null
         val parsed = parsePorcelainV2(status.output)
         return gitCacheLock.withLock {
@@ -948,9 +983,15 @@ public class LoopWorkspaceManager(
 
     private fun sanitizeSegment(raw: String): String {
         val cleaned = raw
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .replace(Regex("\\.{2,}"), "_")
+            .replace(UNSAFE_SEGMENT_REGEX, "_")
+            .replace(MULTI_DOT_REGEX, "_")
             .trim('_', '.')
         return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "track" else cleaned
+    }
+
+    private companion object {
+        val WHITESPACE_REGEX = Regex("\\s+")
+        val UNSAFE_SEGMENT_REGEX = Regex("[^A-Za-z0-9._-]")
+        val MULTI_DOT_REGEX = Regex("\\.{2,}")
     }
 }

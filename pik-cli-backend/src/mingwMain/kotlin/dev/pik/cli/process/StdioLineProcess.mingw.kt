@@ -703,14 +703,13 @@ private class MingwStdioLineProcess private constructor(
             } catch (_: Throwable) {
                 // Pipe closed or teardown
             } finally {
+                val p = handleLock.withLock { hProcess }
+                if (p != null) {
+                    WaitForSingleObject(p, 500u)
+                }
                 val code = handleLock.withLock {
-                    val p = hProcess
-                    if (p != null) {
-                        WaitForSingleObject(p, 500u)
-                        queryWin32ExitCode(p)
-                    } else {
-                        -1
-                    }
+                    val cur = hProcess
+                    if (cur != null) queryWin32ExitCode(cur) else -1
                 }
                 alive = false
                 exitCode.complete(code)

@@ -173,6 +173,22 @@ public data class LoopStudioDraft(
 
     public fun stepCount(): Int = cachedStepCount
 
+    public fun effectiveDisplayName(): String = LoopLegacyMigration.resolveEffectivePlanName(
+        planId = planId,
+        planName = planName,
+        templateSpec = templateSpec,
+        usedRoleIds = usedRoleIds(),
+    )
+
+    public fun prepareForSave(targetPlanId: String = planId): LoopStudioDraft =
+        LoopLegacyMigration.prepareDraftForSave(this, targetPlanId)
+
+    public fun withPlanName(newName: String): LoopStudioDraft {
+        val clean = newName.trim().ifEmpty { planId.trim().ifEmpty { "Custom Loop" } }
+        if (clean == planName) return this
+        return copy(planName = clean, dirty = true)
+    }
+
     public fun allNodeIds(): Set<String> {
         val ids = HashSet<String>()
         fun walk(node: LoopNode) {
@@ -693,8 +709,7 @@ public data class LoopStudioDraft(
         val shouldClearLegacyPrompt = oldRoleId != newRoleId && oldPrompt.isNotEmpty() && (
             oldPrompt == oldRoleSys ||
                 (newRoleSys.isNotEmpty() && oldPrompt == newRoleSys) ||
-                oldPrompt == S.loopDefaultReadOnlyStepPrompt(oldRoleId) ||
-                oldPrompt == S.loopDefaultWriterStepPrompt(oldRoleId) ||
+                LoopLegacyMigration.isLegacyBoilerplateStepPrompt(oldRoleId, oldPrompt) ||
                 oldPrompt.startsWith("作为 @$oldRoleId ") ||
                 oldPrompt.startsWith("Review current state read-only as @$oldRoleId") ||
                 oldPrompt.startsWith("Execute this step as @$oldRoleId")
@@ -734,8 +749,30 @@ public data class LoopStudioDraft(
         totalFixes += mailFixes
         val (dedupRoot, dupFixes) = deduplicateRolePromptSteps(prunedMailRoot, nextDraft.roles)
         totalFixes += dupFixes
+        val (legacyCleanedRoot, legacyPromptFixes) = clearLegacyBoilerplateStepPrompts(dedupRoot, nextDraft.roles)
+        totalFixes += legacyPromptFixes
+        val afterRoot = if (legacyCleanedRoot === nextDraft.root) nextDraft else nextDraft.copy(root = legacyCleanedRoot)
+        val hasStaleMeta = LoopLegacyMigration.isStaleBuiltInRingPlanName(
+            planId = afterRoot.planId,
+            planName = afterRoot.planName,
+            usedRoleIds = afterRoot.usedRoleIds(),
+        ) || (
+            !LoopLegacyMigration.isBuiltInRingPlanId(afterRoot.planId) &&
+                LoopLegacyMigration.isBuiltInRingDescription(afterRoot.description)
+            )
+        val finalDraft = if (hasStaleMeta) {
+            val normalized = LoopLegacyMigration.prepareDraftForSave(afterRoot, afterRoot.planId)
+            if (normalized.planName != afterRoot.planName || normalized.description != afterRoot.description) {
+                totalFixes++
+                normalized
+            } else {
+                afterRoot
+            }
+        } else {
+            afterRoot
+        }
         if (totalFixes == 0) return this to 0
-        return nextDraft.copy(root = dedupRoot, dirty = true) to totalFixes
+        return finalDraft.copy(dirty = true) to totalFixes
     }
 
     /**
@@ -1531,6 +1568,50 @@ public data class LoopStudioDraft(
                     val stepTrim = node.promptTemplate.trim()
                     val roleTrim = roles[node.roleId]?.spec?.systemPrompt?.trim().orEmpty()
                     if (stepTrim.isNotEmpty() && roleTrim.isNotEmpty() && stepTrim == roleTrim) {
+                        counter[0]++
+                        node.copy(promptTemplate = "")
+                    } else {
+                        node
+                    }
+                }
+                is LoopNode.Sequence -> {
+                    val nextSteps = node.steps.map(::walk)
+                    if (nextSteps == node.steps) node else node.copy(steps = nextSteps)
+                }
+                is LoopNode.Repeat -> {
+                    val nextBody = walk(node.body)
+                    if (nextBody === node.body) node else node.copy(body = nextBody)
+                }
+                is LoopNode.Parallel -> {
+                    val nextBranches = node.branches.map { br ->
+                        val nextNode = walk(br.node)
+                        if (nextNode === br.node) br else br.copy(node = nextNode)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var changed = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v)
+                        if (nv !== v) changed = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let(::walk)
+                    if (!changed && nextOther === node.otherwise) node else node.copy(cases = nextCases, otherwise = nextOther)
+                }
+            }
+            val result = walk(root)
+            return (if (counter[0] > 0) result else root) to counter[0]
+        }
+
+        private fun clearLegacyBoilerplateStepPrompts(root: LoopNode, roles: Map<String, RoleEntry>): Pair<LoopNode, Int> {
+            val counter = IntArray(1)
+            fun walk(node: LoopNode): LoopNode = when (node) {
+                is LoopNode.Step -> {
+                    val stepTrim = node.promptTemplate.trim()
+                    val roleTrim = roles[node.roleId]?.spec?.systemPrompt?.trim().orEmpty()
+                    if (stepTrim.isNotEmpty() && roleTrim.isNotEmpty() && LoopLegacyMigration.isLegacyBoilerplateStepPrompt(node.roleId, stepTrim)) {
                         counter[0]++
                         node.copy(promptTemplate = "")
                     } else {

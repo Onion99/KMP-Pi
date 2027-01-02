@@ -38,6 +38,8 @@ import dev.pik.tui.util.visibleWidth
 import dev.pik.tui.util.wrapTextWithAnsi
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.concurrent.Volatile
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -1509,6 +1511,14 @@ public class ToolExecutionComponent(
     private var cachedWidth: Int = -1
     private var cachedThemeVersion: Long = -1L
     private var cachedLines: List<String>? = null
+    // Incremental exact newline counter for streaming shell tools + reusable raw line offset index for virtualized read
+    private var trackedNewlineOutput: String = ""
+    private var trackedNewlineCount: Int = -1
+    private var trackedCleanRawPrefix: String = ""
+    private var cachedReadLineStarts: IntArray? = null
+    private var cachedReadLineEnds: IntArray? = null
+    private var cachedReadLineCount: Int = 0
+    private var cachedReadIndexedOutput: String? = null
 
     private fun invalidateContent() {
         cachedHeader = null
@@ -1517,6 +1527,47 @@ public class ToolExecutionComponent(
         cachedBodyComputed = false
         cachedWrappedBodyLines = null
         cachedLines = null
+    }
+
+    private fun isLikelyStreamingAppend(prev: String, next: String): Boolean {
+        val pLen = prev.length
+        if (pLen == 0 || next.length < pLen) return false
+        if (pLen <= 1024) return next.startsWith(prev)
+        // O(1) three-anchor prefix verification (head 64 + mid 64 + tail 64) eliminates O(N^2) prefix scans
+        // during 400KB+ streaming bash updates; complete() always performs an exact final count.
+        val sample = 64
+        val mid = (pLen - sample) ushr 1
+        val tail = pLen - sample
+        return next.regionMatches(0, prev, 0, sample) &&
+            next.regionMatches(mid, prev, mid, sample) &&
+            next.regionMatches(tail, prev, tail, sample)
+    }
+
+    private fun countNewlinesRange(text: String, fromIndex: Int, endExclusive: Int): Int {
+        var count = 0
+        var nl = text.indexOf('\n', fromIndex)
+        while (nl in fromIndex until endExclusive) {
+            count++
+            nl = text.indexOf('\n', nl + 1)
+        }
+        return count
+    }
+
+    private fun updateTrackedNewlineCount(next: String, exact: Boolean) {
+        if (toolName != "bash" && toolName != "powershell") {
+            trackedNewlineOutput = ""
+            trackedNewlineCount = -1
+            return
+        }
+        val prev = trackedNewlineOutput
+        val prevCount = trackedNewlineCount
+        if (!exact && prevCount >= 0 && isLikelyStreamingAppend(prev, next)) {
+            trackedNewlineCount = prevCount + countNewlinesRange(next, prev.length, next.length)
+            trackedNewlineOutput = next
+        } else {
+            trackedNewlineCount = countNewlinesRange(next, 0, next.length)
+            trackedNewlineOutput = next
+        }
     }
 
     public fun setExpanded(value: Boolean) {
@@ -1542,18 +1593,30 @@ public class ToolExecutionComponent(
     }
 
     public fun updatePartial(result: AgentToolResult) {
-        val next = extractToolOutputText(result)
-        if (outputText != next || details != result.details) {
+        val next = extractToolOutputText(result, incremental = true)
+        val detailsChanged = details != result.details
+        val textChanged = outputText.length != next.length || outputText != next
+        if (textChanged || detailsChanged) {
+            updateTrackedNewlineCount(next, exact = false)
             outputText = next
             details = result.details
-            invalidateContent()
+            if (detailsChanged || (toolName != "bash" && toolName != "powershell")) {
+                invalidateContent()
+            } else {
+                // Streaming bash/powershell header & elapsed meta do not depend on outputText
+                cachedBody = null
+                cachedBodyComputed = false
+                cachedWrappedBodyLines = null
+                cachedLines = null
+            }
         }
     }
 
     public fun complete(result: AgentToolResult, isError: Boolean, elapsedText: String? = null) {
         val nextState = if (isError || result.isError) ToolBoxState.ERROR else ToolBoxState.SUCCESS
-        val nextOutput = extractToolOutputText(result)
+        val nextOutput = extractToolOutputText(result, incremental = false)
         if (state != nextState || outputText != nextOutput || details != result.details || elapsedLabel != elapsedText) {
+            updateTrackedNewlineCount(nextOutput, exact = true)
             state = nextState
             outputText = nextOutput
             details = result.details
@@ -1576,14 +1639,28 @@ public class ToolExecutionComponent(
             return cachedLines!!
         }
         val showBody = expanded || ToolRenderers.shouldShowBodyWhenCollapsed(toolName, state)
+        val useVirtualizedRead = expanded &&
+            toolName == "read" &&
+            state != ToolBoxState.ERROR &&
+            outputText.isNotBlank() &&
+            outputText.length > 2_048
+
         if (cachedContentThemeVersion != themeVer || cachedHeader == null || cachedMeta == null) {
             cachedHeader = ToolRenderers.renderHeader(toolName, args, state, details, spinnerGlyph = spinnerGlyph)
             cachedMeta = ToolRenderers.renderTimelineMeta(toolName, args, outputText, state, details, elapsedLabel)
             cachedContentThemeVersion = themeVer
         }
-        if (cachedBodyThemeVersion != themeVer || !cachedBodyComputed) {
+        if (!useVirtualizedRead && (cachedBodyThemeVersion != themeVer || !cachedBodyComputed)) {
             cachedBody = if (showBody) {
-                ToolRenderers.renderBody(toolName, args, outputText, details, expanded, state = state)
+                ToolRenderers.renderBody(
+                    toolName,
+                    args,
+                    outputText,
+                    details,
+                    expanded,
+                    state = state,
+                    knownNewlineCount = trackedNewlineCount,
+                )
             } else {
                 null
             }
@@ -1621,6 +1698,17 @@ public class ToolExecutionComponent(
             cachedWrappedBodyState == state
         ) {
             cachedWrappedBodyLines!!
+        } else if (useVirtualizedRead) {
+            val bodyIndent = headIndent + 2
+            val bodyW = (colW - bodyIndent - rightPad).coerceAtLeast(1)
+            val prefCanvas = InteractiveTheme.canvasSpaces(leftM + bodyIndent)
+            val suffCanvas = InteractiveTheme.canvasSpaces(rightM + rightPad)
+            val built = buildVirtualizedReadBody(bodyW, prefCanvas, suffCanvas)
+            cachedWrappedBodyLines = built
+            cachedWrappedBodyWidth = width
+            cachedWrappedBodyThemeVersion = themeVer
+            cachedWrappedBodyState = state
+            built
         } else {
             val body = cachedBody
             val built: List<String> = if (body.isNullOrBlank()) {
@@ -1805,12 +1893,191 @@ public class ToolExecutionComponent(
         return if (first == '@') '\u0000' else first
     }
 
-    private fun extractToolOutputText(result: AgentToolResult): String {
+    private fun ensureReadLineIndex() {
+        val text = outputText
+        if (cachedReadIndexedOutput === text && cachedReadLineStarts != null && cachedReadLineEnds != null) return
+        val len = text.length
+        var cap = 256
+        var starts = IntArray(cap)
+        var ends = IntArray(cap)
+        var count = 0
+        var pos = 0
+        while (true) {
+            val nl = text.indexOf('\n', pos)
+            val rawEnd = if (nl < 0) len else nl
+            val trimEnd = if (rawEnd > pos && text[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+            if (count == cap) {
+                cap = cap shl 1
+                starts = starts.copyOf(cap)
+                ends = ends.copyOf(cap)
+            }
+            starts[count] = pos
+            ends[count] = trimEnd
+            count++
+            if (nl < 0) break
+            pos = nl + 1
+        }
+        cachedReadLineStarts = starts
+        cachedReadLineEnds = ends
+        cachedReadLineCount = count
+        cachedReadIndexedOutput = text
+    }
+
+    private fun buildVirtualizedReadBody(
+        bodyW: Int,
+        prefCanvas: String,
+        suffCanvas: String,
+    ): List<String> {
+        ensureReadLineIndex()
+        val text = outputText
+        val starts = cachedReadLineStarts!!
+        val ends = cachedReadLineEnds!!
+        val lineCount = cachedReadLineCount
+        val pathArg = (args["path"] as? JsonPrimitive)?.contentOrNull
+        val lang = dev.pik.tui.util.SyntaxHighlight.detectLanguageFromPath(pathArg)
+        val startOffset = ((args["offset"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val gutterWidth = (startOffset + (lineCount - 1).coerceAtLeast(0)).toString().length.coerceAtLeast(4)
+        val gutterCols = gutterWidth + 2
+
+        fun isBannerAt(s: Int, e: Int): Boolean {
+            val l = e - s
+            if (l < 14) return false
+            val c0 = text[s]
+            return (c0 == '[' && (text.startsWith("[Showing lines ", s) || text.startsWith("[More lines remain", s))) ||
+                (c0 == 'S' && text.startsWith("Showing lines ", s))
+        }
+
+        // Compute exact line-number assignment and wrapped-row heights without syntax-highlighting offscreen rows.
+        val lineNumbers = IntArray(lineCount)
+        var curNum = startOffset
+        var allSingleRow = true
+        var rowEnds: IntArray? = null
+        var accRows = 0
+        for (i in 0 until lineCount) {
+            val s = starts[i]
+            val e = ends[i]
+            val banner = isBannerAt(s, e)
+            val assignedNum = if (banner) -1 else curNum++
+            lineNumbers[i] = assignedNum
+            val rawLen = e - s
+            val maxAsciiFit = if (banner) bodyW else (bodyW - gutterCols)
+            var h = 1
+            var fastAsciiOk = rawLen <= maxAsciiFit
+            if (fastAsciiOk) {
+                for (k in s until e) {
+                    val ch = text[k].code
+                    if (ch < 0x20 || ch >= 0x7F) {
+                        fastAsciiOk = false
+                        break
+                    }
+                }
+            }
+            if (!fastAsciiOk) {
+                val raw = text.substring(s, e)
+                val styled = formatReadSourceLine(raw, assignedNum, gutterWidth, lang)
+                h = wrapTextWithAnsi(styled, bodyW).size
+                if (h != 1 && allSingleRow) {
+                    allSingleRow = false
+                    rowEnds = IntArray(lineCount)
+                    for (j in 0 until i) rowEnds[j] = j + 1
+                    accRows = i
+                }
+            }
+            accRows += h
+            if (rowEnds != null) rowEnds[i] = accRows
+        }
+
+        val totalRows = if (allSingleRow) lineCount else accRows
+        val syntaxTheme = InteractiveTheme.current.syntax
+        return object : AbstractList<String>() {
+            // Bounded direct-mapped cache (256 slots) keeps repeated viewport reads O(1) with tiny RAM
+            private val cacheKeys = IntArray(256) { -1 }
+            private val cacheVals = arrayOfNulls<String>(256)
+
+            override val size: Int get() = totalRows
+
+            override fun get(index: Int): String {
+                if (index !in 0 until totalRows) throw IndexOutOfBoundsException("Index $index out of bounds for length $totalRows")
+                val slot = index and 255
+                if (cacheKeys[slot] == index) {
+                    cacheVals[slot]?.let { return it }
+                }
+                val srcIdx: Int
+                val subRow: Int
+                if (allSingleRow) {
+                    srcIdx = index
+                    subRow = 0
+                } else {
+                    val re = rowEnds!!
+                    var lo = 0
+                    var hi = lineCount - 1
+                    while (lo < hi) {
+                        val mid = (lo + hi) ushr 1
+                        if (re[mid] <= index) lo = mid + 1 else hi = mid
+                    }
+                    srcIdx = lo
+                    val segStart = if (lo == 0) 0 else re[lo - 1]
+                    subRow = index - segStart
+                }
+                val raw = text.substring(starts[srcIdx], ends[srcIdx])
+                val styled = formatReadSourceLine(raw, lineNumbers[srcIdx], gutterWidth, lang, syntaxTheme)
+                val renderedRow = if (allSingleRow) {
+                    prefCanvas + InteractiveTheme.fillCanvas(styled, bodyW) + suffCanvas
+                } else {
+                    val wrapped = wrapTextWithAnsi(styled, bodyW)
+                    val wl = wrapped.getOrElse(subRow) { wrapped.lastOrNull().orEmpty() }
+                    prefCanvas + InteractiveTheme.fillCanvas(wl, bodyW) + suffCanvas
+                }
+                cacheKeys[slot] = index
+                cacheVals[slot] = renderedRow
+                return renderedRow
+            }
+        }
+    }
+
+    private fun formatReadSourceLine(
+        raw: String,
+        lineNum: Int,
+        gutterWidth: Int,
+        lang: String?,
+        syntaxTheme: dev.pik.tui.util.SyntaxTheme = InteractiveTheme.current.syntax,
+    ): String {
+        if (lineNum < 0) return InteractiveTheme.dim(raw)
+        val num = InteractiveTheme.muted(lineNum.toString().padStart(gutterWidth) + "  ")
+        val highlighted = if (lang != null) {
+            dev.pik.tui.util.SyntaxHighlight.highlightLine(raw, lang, syntaxTheme)
+        } else {
+            raw
+        }
+        return num + InteractiveTheme.primary(highlighted)
+    }
+
+    private fun sanitizeUntrustedToolText(raw: String, incremental: Boolean): String {
+        val prev = trackedCleanRawPrefix
+        val scanFrom = if (incremental && prev.isNotEmpty() && isLikelyStreamingAppend(prev, raw)) prev.length else 0
+        if (raw.indexOf('\u001B', scanFrom) < 0) {
+            trackedCleanRawPrefix = raw
+            return raw
+        }
+        if (raw.indexOf("\u001B_pi:", scanFrom) < 0) {
+            if (scanFrom > 0 || raw.indexOf("\u001B_pi:") < 0) {
+                trackedCleanRawPrefix = raw
+                return raw
+            }
+        }
+        trackedCleanRawPrefix = ""
+        return raw.replace(dev.pik.tui.util.CURSOR_MARKER, "")
+            .replace(dev.pik.tui.util.FAKE_CURSOR_START, "")
+            .replace(dev.pik.tui.util.FAKE_CURSOR_END, "")
+    }
+
+    private fun extractToolOutputText(result: AgentToolResult, incremental: Boolean = false): String {
         val blocks = result.content
         if (blocks.isEmpty()) return ""
         if (blocks.size == 1) {
-            return (blocks[0] as? TextContent)?.text.orEmpty()
+            return sanitizeUntrustedToolText((blocks[0] as? TextContent)?.text.orEmpty(), incremental)
         }
+        trackedCleanRawPrefix = ""
         val sb = StringBuilder()
         var first = true
         for (block in blocks) {
@@ -1820,7 +2087,7 @@ public class ToolExecutionComponent(
                 sb.append(block.text)
             }
         }
-        return sb.toString()
+        return sanitizeUntrustedToolText(sb.toString(), incremental = false)
     }
 }
 

@@ -72,6 +72,7 @@ import dev.pik.coding.runtime.AgentSessionEvent
 import dev.pik.coding.runtime.NavigateTreeOptions
 import dev.pik.coding.runtime.PromptOptions
 import dev.pik.coding.loop.LoopAiDraftRequest
+import dev.pik.coding.loop.LoopLegacyMigration
 import dev.pik.coding.loop.LoopPlanAiDrafter
 import dev.pik.coding.loop.LoopPlanLoader
 import dev.pik.coding.loop.LoopPresetInfo
@@ -4133,14 +4134,20 @@ public class InteractiveMode(
                         agentDir = session.agentDir,
                         fs = session.fs,
                     )
-                    restoredFromLastTemplateName = loaded.plan.name
-                    LoopStudioDraft.fromPlan(
+                    val restoredDraft = LoopStudioDraft.fromPlan(
                         plan = loaded.plan,
                         discoveredRoles = discoveredRoles,
                         fromProjectConfig = loaded.fromProjectConfig,
                         templateSpec = canonicalSpec,
                     )
+                    restoredFromLastTemplateName = restoredDraft.effectiveDisplayName()
+                    restoredDraft
                 }.getOrElse {
+                    if (LoopLegacyMigration.isRemovedLegacyPresetSpec(rememberedSpec)) {
+                        if (session.settingsManager.setLoopLastTemplate(null)) {
+                            scheduleSettingsSave()
+                        }
+                    }
                     LoopStudioDraft.defaultStarter(discoveredRoles, initialGoal)
                 }
             } else {
@@ -4585,7 +4592,8 @@ public class InteractiveMode(
                             onSelect = { item ->
                                 closeOverlay()
                                 val toProject = item.value == "project"
-                                val planToSave = currentDraft.copy(planId = cleanId).toLoopPlan(pruneUnusedRoles = true)
+                                val preparedDraft = currentDraft.prepareForSave(cleanId)
+                                val planToSave = preparedDraft.toLoopPlan(pruneUnusedRoles = true)
                                 runCatching {
                                     val path = LoopRoleStore.savePlanJson(
                                         plan = planToSave,
@@ -4605,7 +4613,9 @@ public class InteractiveMode(
                                     recordLastLoopTemplate(savedSpec)
                                     studioModal.markPlanSaved(
                                         savedPath = path,
-                                        planId = cleanId,
+                                        planId = preparedDraft.planId,
+                                        planName = preparedDraft.planName,
+                                        description = preparedDraft.description,
                                         fromProjectConfig = toProject,
                                         templateSpec = savedSpec,
                                     )
@@ -4640,12 +4650,13 @@ public class InteractiveMode(
                     showToast(S.loopSavePlanFailed("Untrusted project workspace"), InteractiveTheme::error)
                     true
                 } else {
-                    val planToSave = currentDraft.toLoopPlan(pruneUnusedRoles = true).copy(sourcePath = null)
+                    val preparedDraft = currentDraft.prepareForSave(currentDraft.planId)
+                    val planToSave = preparedDraft.toLoopPlan(pruneUnusedRoles = true).copy(sourcePath = null)
                     runCatching {
                         val toProject = currentDraft.fromProjectConfig
                         val savedPath = if (
-                            targetPath.replace('\\', '/').endsWith("/.pik/loops/${currentDraft.planId}.json", ignoreCase = true) ||
-                            targetPath.replace('\\', '/').endsWith("/loops/${currentDraft.planId}.json", ignoreCase = true)
+                            targetPath.replace('\\', '/').endsWith("/.pik/loops/${preparedDraft.planId}.json", ignoreCase = true) ||
+                            targetPath.replace('\\', '/').endsWith("/loops/${preparedDraft.planId}.json", ignoreCase = true)
                         ) {
                             LoopRoleStore.savePlanJson(
                                 plan = planToSave,
@@ -4664,7 +4675,7 @@ public class InteractiveMode(
                             targetPath
                         }
                         val savedSpec = LoopPlanLoader.canonicalSavedPlanSpec(
-                            planId = currentDraft.planId,
+                            planId = preparedDraft.planId,
                             savedPath = savedPath,
                             toProject = toProject,
                             cwd = session.cwd,
@@ -4673,7 +4684,9 @@ public class InteractiveMode(
                         recordLastLoopTemplate(savedSpec)
                         studioModal.markPlanSaved(
                             savedPath = savedPath,
-                            planId = currentDraft.planId,
+                            planId = preparedDraft.planId,
+                            planName = preparedDraft.planName,
+                            description = preparedDraft.description,
                             fromProjectConfig = toProject,
                             templateSpec = savedSpec,
                         )
@@ -4685,6 +4698,26 @@ public class InteractiveMode(
                     }
                     true
                 }
+            },
+            onRenamePlan = { currentName, apply ->
+                val renameModal = TextInputModal(
+                    prompt = S.loopRenamePlanPrompt,
+                    placeholder = S.loopRenamePlanPlaceholder,
+                    initialValue = currentName,
+                    keybindings = keybindings,
+                    onSubmit = { submitted ->
+                        closeOverlay()
+                        apply(submitted)
+                        showStudio()
+                    },
+                    onCancel = {
+                        closeOverlay()
+                        showStudio()
+                    },
+                )
+                closeOverlay()
+                showModalComponent(S.loopRenamePlanTitle, renameModal, widthPercent = 72, maxWidth = 86)
+                tui.renderNow()
             },
             onQuickEditRolePrompt = { entry, apply ->
                 closeOverlay()
@@ -4959,7 +4992,10 @@ public class InteractiveMode(
                 onExecute = { loopController.handleSlashCommand("stop") },
             )
         } else {
-            val lastLoopTemplate = session.settingsManager.getLoopLastTemplate()
+            val rawLastLoopTemplate = session.settingsManager.getLoopLastTemplate()
+            val lastLoopTemplate = rawLastLoopTemplate?.takeIf {
+                !LoopLegacyMigration.isRemovedLegacyPresetSpec(it) || isTemplateResolvableForPicker(it)
+            }
             entries += PaletteEntry(
                 category = PaletteCategory.LOOP,
                 label = S.palLoopOpenStudio,
@@ -5712,12 +5748,12 @@ public class InteractiveMode(
     }
 
     private fun openTreeSelector(summarizeOnSwitch: Boolean = false) {
-        val tree = session.sessionManager.getTree()
+        val tree = session.sessionManager.getTreeSummaries()
         if (tree.isEmpty()) {
             addNotice(S.treeEmpty)
             return
         }
-        val list = SessionTreePicker(
+        val list = SessionTreePicker.fromSummaries(
             roots = tree,
             currentLeaf = session.sessionManager.getLeafId(),
             terminalRows = { terminal.rows },
@@ -6908,8 +6944,8 @@ public class InteractiveMode(
         private const val MOUSE_WHEEL_LINES: Int = 3
         private const val MULTI_CLICK_WINDOW_MS: Long = 400L
         private const val FILE_CANDIDATES_TTL_MS: Long = 5_000L
-        private const val MAX_FILE_CANDIDATES: Int = 1500
-        private const val MAX_FILE_CANDIDATE_DEPTH: Int = 4
+        private const val MAX_FILE_CANDIDATES: Int = 2500
+        private const val MAX_FILE_CANDIDATE_DEPTH: Int = 12
         private val MUTATING_TOOLS = setOf("write", "edit", "bash", "powershell")
         private val AUTOCOMPLETE_IGNORED_DIRS = setOf(
             ".git",

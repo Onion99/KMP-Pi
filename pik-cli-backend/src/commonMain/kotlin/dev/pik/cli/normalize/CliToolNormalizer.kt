@@ -56,7 +56,7 @@ public object CliToolNormalizer {
                 if (isLikelyPowerShellCommand(cmdPreview)) "powershell" else "bash"
             }
             "read", "read_file", "view_file", "imageview", "image_view" -> "read"
-            "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch", "sed_file", "notebook_edit" -> "edit"
+            "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch", "sed_file", "notebook_edit", "notebookedit" -> "edit"
             "write", "write_file", "write_to_file" -> "write"
             "filechange", "file_change" -> {
                 val changeKind = rawArgs.firstStr("changeKind", "kind", "action")?.lowercase()
@@ -65,9 +65,9 @@ public object CliToolNormalizer {
             "grep", "grep_search", "search_content" -> "grep"
             "glob", "find", "find_by_name", "find_files" -> "find"
             "ls", "list_dir", "list_directory" -> "ls"
-            "search_web", "read_url_content" -> "web"
-            "update_steps" -> "plan"
-            "invoke_subagent", "manage_subagents" -> "agent"
+            "search_web", "read_url_content", "websearch", "webfetch", "web_search", "web_fetch" -> "web"
+            "update_steps", "todowrite", "todo_write" -> "plan"
+            "invoke_subagent", "manage_subagents", "collabagenttoolcall" -> "agent"
             "manage_task", "command_status", "send_command_input" -> "task"
             else -> if (acpKind != null) {
                 mapAcpKind(acpKind, rawArgs, title)

@@ -136,6 +136,7 @@ public object LoopPlanLoader {
                 modelSpec = defaultModelSpec,
                 maxIterations = maxIterations ?: 10,
                 verifierCommand = verifierCommand,
+                discoveredRoles = discoveredRoles,
             )
             else -> throw IllegalArgumentException(
                 "Unknown loop preset or file '$shorthand'. Valid preset: ring[:a,b,...] (or pass a saved loop plan name / .json file path)",
@@ -263,7 +264,7 @@ public object LoopPlanLoader {
     /**
      * Normalizes a resolved loop template/preset into a portable spec string suitable for
      * persisting as the user's last-used loop template:
-     * - Built-in presets & shorthands normalize alias prefixes (`ralph` -> `self`, etc.) while keeping `:args`.
+     * - Built-in starter shorthand normalizes alias prefixes (`pipeline` -> `ring`) while keeping `:args`.
      * - Direct `.json` children of `<cwd>/.pik/loops` collapse to their safe template ID so trust gates
      *   remain enforced and switching projects degrades cleanly.
      * - Direct `.json` children of `<agentDir>/loops` collapse to their safe template ID unless shadowed

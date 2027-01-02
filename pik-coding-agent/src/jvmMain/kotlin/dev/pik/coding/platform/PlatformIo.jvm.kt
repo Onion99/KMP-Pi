@@ -86,7 +86,7 @@ private class JvmChannelAppendWriter(path: Path) : AppendWriter {
     }
 }
 
-private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner, PersistentAppendFiles {
+private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner, PersistentAppendFiles, StreamingPrivateFiles {
     override fun openAppendWriter(path: String): AppendWriter = JvmChannelAppendWriter(toPath(path))
     override fun stamp(path: String): FileStamp {
         val attrs = Files.readAttributes(toPath(path), BasicFileAttributes::class.java)
@@ -176,6 +176,37 @@ private class JvmFileSystem : FileSystem, PositionedFiles, DirectoryScanner, Per
                 StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING,
             )
+            moveWithWindowsRetry(tmp, p)
+        } finally {
+            runCatching { Files.deleteIfExists(tmp) }
+        }
+    }
+
+    override fun writePrivateStreaming(path: String, writer: (appendLine: (String) -> Unit) -> Unit) {
+        val p = toPath(path)
+        p.parent?.let { Files.createDirectories(it) }
+        val tmp = p.resolveSibling("${p.fileName}.${shortHexId(6)}.tmp")
+        try {
+            if (defaultFsSupportsPosix && tmp.fileSystem == java.nio.file.FileSystems.getDefault()) {
+                try {
+                    Files.createFile(tmp, privatePosixFileAttr)
+                } catch (_: UnsupportedOperationException) {
+                    Files.createFile(tmp)
+                }
+            } else {
+                Files.createFile(tmp)
+            }
+            Files.newBufferedWriter(
+                tmp,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+            ).use { bw ->
+                writer { line ->
+                    bw.write(line)
+                    bw.write('\n'.code)
+                }
+            }
             moveWithWindowsRetry(tmp, p)
         } finally {
             runCatching { Files.deleteIfExists(tmp) }
@@ -1455,7 +1486,15 @@ public actual suspend fun openExternalEditor(initialText: String, extension: Str
         val editorRaw = System.getenv("VISUAL")?.trim()?.takeIf { it.isNotEmpty() }
             ?: System.getenv("EDITOR")?.trim()?.takeIf { it.isNotEmpty() }
             ?: if (isWindowsPlatform()) "notepad.exe" else "vi"
-        val tmpPath = Files.createTempFile("pik-edit-", extension)
+        val safeExt = extension.replace(Regex("[^A-Za-z0-9._-]"), "").let { clean ->
+            if (clean.isEmpty() || ".." in clean) ".txt" else if (clean.startsWith('.')) clean else ".$clean"
+        }
+        val tmpPath = if (defaultFsSupportsPosix) {
+            runCatching { Files.createTempFile("pik-edit-", safeExt, privatePosixFileAttr) }
+                .getOrElse { Files.createTempFile("pik-edit-", safeExt) }
+        } else {
+            Files.createTempFile("pik-edit-", safeExt)
+        }
         try {
             Files.writeString(tmpPath, initialText, StandardCharsets.UTF_8)
             val cmdParts = prepareExternalEditorCommand(editorRaw, tmpPath.toAbsolutePath().toString())

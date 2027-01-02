@@ -512,6 +512,9 @@ public interface PikStrings {
     fun loopSavePlanFailed(msg: String?): String
     val loopSavePlanScopeTitle: String
     val loopSavePlanIdTitle: String
+    val loopRenamePlanTitle: String
+    val loopRenamePlanPrompt: String
+    val loopRenamePlanPlaceholder: String
     fun loopRestoredLastTemplate(name: String): String
     fun loopDryRunTitle(stepId: String): String
 
@@ -520,6 +523,7 @@ public interface PikStrings {
     val studioAiDraftingTag: String
     fun studioAiRolesBadge(count: Int): String
     fun studioSavedPlanBanner(path: String): String
+    fun studioRenamedPlanBanner(planName: String): String
     val studioAiDraftingHint: String
     fun studioAiDraftDoneBanner(planName: String, repaired: Boolean, mappedRoles: Int, aiRoles: Int, steps: Int, warnings: Int): String
     fun studioAiDraftFailedBanner(msg: String): String
@@ -763,8 +767,6 @@ public interface PikStrings {
     fun loopRoleCustomDesc(roleId: String): String
     fun loopPresetRingPlanName(roles: List<String>): String
     val loopPresetRingPlanDesc: String
-    val loopPresetRingPlannerStepPrompt: String
-    val loopPresetRingCoderStepPrompt: String
     fun loopPresetRingStageStepPrompt(roleId: String): String
     fun loopDefaultReadOnlyStepPrompt(roleId: String): String
     fun loopDefaultWriterStepPrompt(roleId: String): String

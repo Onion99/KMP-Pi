@@ -250,6 +250,7 @@ public data class LoopReducedState(
     val lastOutcomeByStepId: Map<String, StepOutcome> = emptyMap(),
     val lastOutcomeByTrack: Map<String, StepOutcome> = emptyMap(),
     val lastOutcomeByTrackAndStep: Map<String, StepOutcome> = emptyMap(),
+    val lastGlobalOutcome: StepOutcome? = null,
     val lastHandoffByTrack: Map<String, HandoffPacket> = emptyMap(),
     val trackWorkspaces: Map<String, TrackWorkspaceRecord> = emptyMap(),
     val trackWorkspacesByNodePath: Map<String, TrackWorkspaceRecord> = emptyMap(),
@@ -325,6 +326,7 @@ public class LoopStateMachine(
     public val completedParallelsByNodePath: LinkedHashMap<String, CompletedParallelRecord> = LinkedHashMap()
     public val branchDecisionsByNodePath: LinkedHashMap<String, String> = LinkedHashMap()
     private val completedAncestorPrefixes: HashSet<String> = HashSet()
+    private val latestOutcomeByPrefix: HashMap<String, StepOutcome> = HashMap()
     private val mailChannelById: HashMap<String, String> = HashMap()
     private val handoffsByStepRunId: LinkedHashMap<String, HandoffPacket> = LinkedHashMap()
 
@@ -334,6 +336,15 @@ public class LoopStateMachine(
         while (idx > 0) {
             val prefix = path.substring(0, idx)
             if (!completedAncestorPrefixes.add(prefix)) break
+            idx = path.lastIndexOf('/', idx - 1)
+        }
+    }
+
+    private fun indexCompletedOutcomePrefixes(path: String, outcome: StepOutcome) {
+        latestOutcomeByPrefix[path] = outcome
+        var idx = path.lastIndexOf('/')
+        while (idx > 0) {
+            latestOutcomeByPrefix[path.substring(0, idx)] = outcome
             idx = path.lastIndexOf('/', idx - 1)
         }
     }
@@ -433,7 +444,9 @@ public class LoopStateMachine(
         branchDecisionsByNodePath.clear()
         branchDecisionsByNodePath.putAll(reduced.branchDecisionsByNodePath)
         completedAncestorPrefixes.clear()
+        latestOutcomeByPrefix.clear()
         for (p in reduced.completedNodePaths) indexCompletedPrefixes(p)
+        for ((p, o) in reduced.completedOutcomesByNodePath) indexCompletedOutcomePrefixes(p, o)
         for (p in reduced.completedParallelsByNodePath.keys) indexCompletedPrefixes(p)
         for (p in reduced.branchDecisionsByNodePath.keys) indexCompletedPrefixes(p)
         inFlightSteps.clear()
@@ -455,7 +468,8 @@ public class LoopStateMachine(
                 lastOutcomeByTrackAndStep[k.substring(0, sep) to k.substring(sep + 2)] = v
             }
         }
-        lastGlobalOutcome = reduced.lastOutcomeByTrack.values.lastOrNull()
+        lastGlobalOutcome = reduced.lastGlobalOutcome
+            ?: reduced.lastOutcomeByTrack.values.lastOrNull()
             ?: reduced.lastOutcomeByStepId.values.lastOrNull()
         lastHandoffByTrack.clear()
         lastHandoffByTrack.putAll(reduced.lastHandoffByTrack)
@@ -535,19 +549,12 @@ public class LoopStateMachine(
     }
 
     /**
-     * Returns the last recorded outcome under [iterPath] without mutating newer outcomes hydrated
-     * from subsequent iterations, allowing resume to fast-forward past superseded iterations cleanly.
+     * Returns the last recorded outcome under [iterPath] in O(1) via [latestOutcomeByPrefix] without
+     * mutating newer outcomes hydrated from subsequent iterations, allowing resume to fast-forward
+     * past thousands of superseded iterations cleanly.
      */
-    public fun latestCompletedOutcomeUnderPrefix(iterPath: String): StepOutcome? {
-        val prefix = "$iterPath/"
-        var latest: StepOutcome? = null
-        for ((path, outcome) in completedOutcomesByNodePath) {
-            if (path == iterPath || path.startsWith(prefix)) {
-                latest = outcome
-            }
-        }
-        return latest
-    }
+    public fun latestCompletedOutcomeUnderPrefix(iterPath: String): StepOutcome? =
+        latestOutcomeByPrefix[iterPath]
 
     public fun lookupOutcome(stepId: String?, trackId: String): StepOutcome? =
         if (!stepId.isNullOrBlank()) {
@@ -657,7 +664,7 @@ public class LoopStateMachine(
                 if (entry.countsAsCompleted) {
                     completedNodePaths += entry.nodePath
                     indexCompletedPrefixes(entry.nodePath)
-                    completedOutcomesByNodePath[entry.nodePath] = StepOutcome(
+                    val compactOutcome = StepOutcome(
                         verdict = entry.outcome.verdict,
                         summary = "",
                         done = entry.outcome.done,
@@ -665,6 +672,8 @@ public class LoopStateMachine(
                         failed = entry.outcome.failed,
                         verifierPassed = entry.outcome.verifierPassed,
                     )
+                    completedOutcomesByNodePath[entry.nodePath] = compactOutcome
+                    indexCompletedOutcomePrefixes(entry.nodePath, compactOutcome)
                 }
                 val dTok = entry.deltaTokens.coerceAtLeast(0L)
                 val dCost = entry.deltaCostUsd.coerceAtLeast(0.0)
@@ -923,6 +932,7 @@ public class LoopStateMachine(
             lastOutcomeByStepId = lastOutcomeByStepId.toMap(),
             lastOutcomeByTrack = lastOutcomeByTrack.toMap(),
             lastOutcomeByTrackAndStep = lastOutcomeByTrackAndStep.entries.associate { (k, v) -> "${k.first}::${k.second}" to v },
+            lastGlobalOutcome = lastGlobalOutcome,
             lastHandoffByTrack = lastHandoffByTrack.toMap(),
             trackWorkspaces = trackWorkspaces.toMap(),
             trackWorkspacesByNodePath = trackWorkspacesByNodePath.toMap(),
@@ -1014,11 +1024,21 @@ public class LoopLedgerStore(
         totalSteps: Int,
         minStepInterval: Int = 50,
         minElapsedMs: Long = 10_000L,
+        minTimeBasedStepDelta: Int = 10,
+        minTailBytesForTimeTrigger: Long = 64L * 1024L,
     ): Boolean {
         val lastStep = lastCheckpointStep
         if (lastStep < 0) return true
-        if ((totalSteps - lastStep) >= minStepInterval) return true
-        return (currentTimeMillis() - lastCheckpointAtMs) >= minElapsedMs
+        val stepDelta = totalSteps - lastStep
+        if (stepDelta >= minStepInterval) return true
+        val elapsedDue = (currentTimeMillis() - lastCheckpointAtMs) >= minElapsedMs
+        if (!elapsedDue) return false
+        val tailBytes = if (trackedLedgerBytes >= 0L && lastCheckpointOffset >= 0L) {
+            trackedLedgerBytes - lastCheckpointOffset
+        } else {
+            0L
+        }
+        return stepDelta >= minTimeBasedStepDelta || tailBytes >= minTailBytesForTimeTrigger
     }
 
     public suspend fun close() {
@@ -1165,12 +1185,22 @@ public class LoopLedgerStore(
         minElapsedMs: Long = 10_000L,
         force: Boolean = false,
         preserveStateOffset: Boolean = false,
+        minTimeBasedStepDelta: Int = 10,
+        minTailBytesForTimeTrigger: Long = 64L * 1024L,
     ): Boolean = writeMutex.withLock {
         val now = currentTimeMillis()
+        val stepDelta = state.totalSteps - lastCheckpointStep
+        val tailBytes = if (trackedLedgerBytes >= 0L && lastCheckpointOffset >= 0L) {
+            trackedLedgerBytes - lastCheckpointOffset
+        } else {
+            0L
+        }
+        val timeTriggered = (now - lastCheckpointAtMs) >= minElapsedMs &&
+            (stepDelta >= minTimeBasedStepDelta || tailBytes >= minTailBytesForTimeTrigger)
         val due = force ||
             lastCheckpointStep < 0 ||
-            (state.totalSteps - lastCheckpointStep) >= minStepInterval ||
-            (now - lastCheckpointAtMs) >= minElapsedMs
+            stepDelta >= minStepInterval ||
+            timeTriggered
         if (!due) return@withLock false
         saveCheckpointLocked(
             state = state,
@@ -1247,8 +1277,22 @@ public class LoopLedgerStore(
         val positioned = fs.positionedFiles() ?: return emptyList<LoopLedgerEntry>() to false
         val out = mutableListOf<LoopLedgerEntry>()
         val buf = ByteArray(16 * 1024)
-        var carry = ByteArray(0)
+        var carryBuf = ByteArray(4096)
+        var carryLen = 0
         var sawCorrupt = false
+
+        fun appendCarry(src: ByteArray, from: Int, to: Int) {
+            val add = to - from
+            if (add <= 0) return
+            val needed = carryLen + add
+            if (needed > carryBuf.size) {
+                var newCap = carryBuf.size * 2
+                while (newCap < needed) newCap *= 2
+                carryBuf = carryBuf.copyOf(newCap)
+            }
+            src.copyInto(carryBuf, destinationOffset = carryLen, startIndex = from, endIndex = to)
+            carryLen = needed
+        }
 
         fun parseLineBytes(bytes: ByteArray, start: Int, end: Int) {
             var e = end
@@ -1270,12 +1314,10 @@ public class LoopLedgerStore(
             var segStart = 0
             for (i in 0 until n) {
                 if (buf[i] == '\n'.code.toByte()) {
-                    if (carry.isNotEmpty()) {
-                        val combined = ByteArray(carry.size + (i - segStart))
-                        carry.copyInto(combined, 0)
-                        buf.copyInto(combined, carry.size, segStart, i)
-                        parseLineBytes(combined, 0, combined.size)
-                        carry = ByteArray(0)
+                    if (carryLen > 0) {
+                        appendCarry(buf, segStart, i)
+                        parseLineBytes(carryBuf, 0, carryLen)
+                        carryLen = 0
                     } else {
                         parseLineBytes(buf, segStart, i)
                     }
@@ -1283,16 +1325,12 @@ public class LoopLedgerStore(
                 }
             }
             if (segStart < n) {
-                val rem = n - segStart
-                val next = ByteArray(carry.size + rem)
-                carry.copyInto(next, 0)
-                buf.copyInto(next, carry.size, segStart, n)
-                carry = next
+                appendCarry(buf, segStart, n)
             }
             true
         }
-        if (carry.isNotEmpty()) {
-            parseLineBytes(carry, 0, carry.size)
+        if (carryLen > 0) {
+            parseLineBytes(carryBuf, 0, carryLen)
         }
         return out to !sawCorrupt
     }

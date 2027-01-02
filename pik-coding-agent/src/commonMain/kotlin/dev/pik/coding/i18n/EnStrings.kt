@@ -625,6 +625,9 @@ public object EnStrings : PikStrings {
     override fun loopSavePlanFailed(msg: String?): String = "Failed to save blueprint: $msg"
     override val loopSavePlanScopeTitle: String = "Blueprint Destination"
     override val loopSavePlanIdTitle: String = "Save LoopPlan JSON"
+    override val loopRenamePlanTitle: String = "Rename Blueprint Display Name"
+    override val loopRenamePlanPrompt: String = "Blueprint display name (blank = blueprint ID):"
+    override val loopRenamePlanPlaceholder: String = "e.g. Perf Optimization Ring"
     override fun loopRestoredLastTemplate(name: String): String = "✓ Restored last template \"$name\""
     override fun loopDryRunTitle(stepId: String): String = "Dry-Run Preview · $stepId (Zero Side-Effects)"
 
@@ -633,6 +636,7 @@ public object EnStrings : PikStrings {
     override val studioAiDraftingTag: String = " · drafting..."
     override fun studioAiRolesBadge(count: Int): String = " · $count AI"
     override fun studioSavedPlanBanner(path: String): String = "✓ Saved blueprint → $path"
+    override fun studioRenamedPlanBanner(planName: String): String = "✓ Renamed blueprint to \"$planName\""
     override val studioAiDraftingHint: String = "Generating roles and blueprint..."
     override fun studioAiDraftDoneBanner(planName: String, repaired: Boolean, mappedRoles: Int, aiRoles: Int, steps: Int, warnings: Int): String {
         val repairTag = if (repaired) " (repaired)" else ""
@@ -824,7 +828,7 @@ public object EnStrings : PikStrings {
     override val nodeRepeatSourceStep: String = "From step"
     override val nodeRepeatExpectedValue: String = "Expected"
     override val nodeRepeatOptional: String = "(optional)"
-    override val nodeRepeatSourceStepPlaceholder: String = "Blank = last step, or step-reviewer"
+    override val nodeRepeatSourceStepPlaceholder: String = "Blank = last step, or step-coder"
     override val nodeRepeatTriggerKindLabel: String = "Trigger"
     override val nodeRepeatTriggerArgLabel: String = "Trigger arg"
     override val nodeRepeatTriggerMsHint: String = "Milliseconds, e.g. 3000"
@@ -920,8 +924,6 @@ public object EnStrings : PikStrings {
     override fun loopPresetRingPlanName(roles: List<String>): String =
         "Role Ring (${roles.joinToString(" -> ")})"
     override val loopPresetRingPlanDesc: String = "Rotating multi-role pipeline iterating until complete"
-    override val loopPresetRingPlannerStepPrompt: String = loopRolePlannerPrompt
-    override val loopPresetRingCoderStepPrompt: String = loopRoleCoderPrompt
     override fun loopPresetRingStageStepPrompt(roleId: String): String = "Complete the '$roleId' stage and pass clear handoff notes to the next step."
 
     override fun loopDefaultReadOnlyStepPrompt(roleId: String): String =

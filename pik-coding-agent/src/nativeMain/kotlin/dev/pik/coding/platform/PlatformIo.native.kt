@@ -512,9 +512,8 @@ private class PosixFileSystem : FileSystem, PositionedFiles, DirectoryScanner, P
         val info = nativePathInfo(p)
         val fp = nativeOpenFile(p, "rb") ?: throw IllegalStateException("File not found: $path")
         return try {
-            if (info.isFile && info.size >= 0L && info.size <= Int.MAX_VALUE.toLong()) {
+            if (info.isFile && info.size > 0L && info.size <= Int.MAX_VALUE.toLong()) {
                 val expected = info.size.toInt()
-                if (expected == 0) return ByteArray(0)
                 val out = ByteArray(expected)
                 var pos = 0
                 out.usePinned { pinned ->

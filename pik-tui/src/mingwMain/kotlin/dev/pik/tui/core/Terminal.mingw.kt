@@ -11,6 +11,8 @@ import dev.pik.tui.input.Win32ConsoleInputTranslator
 import dev.pik.tui.input.detectTerminalMultiplexer
 import dev.pik.tui.util.TerminalColorSupport
 import dev.pik.tui.util.detectTerminalColorSupport
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CArrayPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.addressOf
@@ -19,7 +21,9 @@ import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.nativeHeap
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.set
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
@@ -68,6 +72,14 @@ private const val WIN_ENABLE_MOUSE_INPUT: UInt = 0x0010u
 private const val WIN_ENABLE_QUICK_EDIT_MODE: UInt = 0x0040u
 private const val WIN_ENABLE_EXTENDED_FLAGS: UInt = 0x0080u
 
+// Pre-allocated native-heap emergency cleanup bytes so SetConsoleCtrlHandler never allocates managed Kotlin heap objects
+private val EMERGENCY_CLEANUP_STR = "\u001B[<u\u001B[?1006l\u001B[?1002l\u001B[?1000l\u001B[?2004l\u001B[?7h\u001B[?1049l\u001B[?25h"
+private val emergencyCleanupLen: UInt = EMERGENCY_CLEANUP_STR.length.toUInt()
+private val emergencyCleanupBuf: CArrayPointer<ByteVar> = nativeHeap.allocArray<ByteVar>(EMERGENCY_CLEANUP_STR.length).also { ptr ->
+    for (i in EMERGENCY_CLEANUP_STR.indices) ptr[i] = EMERGENCY_CLEANUP_STR[i].code.toByte()
+}
+private val emergencyWrittenVar: DWORDVar = nativeHeap.alloc<DWORDVar>()
+
 // Global emergency restore snapshot for atexit / SetConsoleCtrlHandler when process terminates abruptly
 @Volatile private var emergencyActive: Boolean = false
 @Volatile private var emergencyInHandle: HANDLE? = null
@@ -83,14 +95,7 @@ private fun performEmergencyConsoleRestore() {
     emergencyActive = false
     val hOut = emergencyOutHandle
     if (hOut != null && hOut != INVALID_HANDLE_VALUE) {
-        val cleanup = "\u001B[<u\u001B[?1006l\u001B[?1002l\u001B[?1000l\u001B[?2004l\u001B[?7h\u001B[?1049l\u001B[?25h"
-            .encodeToByteArray()
-        memScoped {
-            val written = alloc<DWORDVar>()
-            cleanup.usePinned { pinned ->
-                WriteFile(hOut, pinned.addressOf(0), cleanup.size.toUInt(), written.ptr, null)
-            }
-        }
+        WriteFile(hOut, emergencyCleanupBuf, emergencyCleanupLen, emergencyWrittenVar.ptr, null)
         SetConsoleMode(hOut, emergencyOutMode)
     }
     val hIn = emergencyInHandle
@@ -476,24 +481,28 @@ public class WindowsConsoleTerminal(
         savedOutputCp = null
     }
 
+    private val writeLock: TuiLock = createTuiLock()
+
     override fun write(data: String) {
         if (data.isEmpty()) return
         val bytes = data.encodeToByteArray()
-        memScoped {
-            val writtenVar = alloc<DWORDVar>()
-            var offset = 0
-            bytes.usePinned { pinned ->
-                while (offset < bytes.size) {
-                    val ok = WriteFile(
-                        hOut,
-                        pinned.addressOf(offset),
-                        (bytes.size - offset).toUInt(),
-                        writtenVar.ptr,
-                        null,
-                    ) != 0
-                    val n = writtenVar.value.toInt()
-                    if (!ok || n <= 0) break
-                    offset += n
+        writeLock.withLock {
+            memScoped {
+                val writtenVar = alloc<DWORDVar>()
+                var offset = 0
+                bytes.usePinned { pinned ->
+                    while (offset < bytes.size) {
+                        val ok = WriteFile(
+                            hOut,
+                            pinned.addressOf(offset),
+                            (bytes.size - offset).toUInt(),
+                            writtenVar.ptr,
+                            null,
+                        ) != 0
+                        val n = writtenVar.value.toInt()
+                        if (!ok || n <= 0) break
+                        offset += n
+                    }
                 }
             }
         }

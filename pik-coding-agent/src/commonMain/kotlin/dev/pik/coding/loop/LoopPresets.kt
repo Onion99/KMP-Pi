@@ -45,7 +45,7 @@ public object LoopPresets {
             modelSpec = modelSpec,
             readOnly = forceReadOnly,
             toolNames = if (forceReadOnly) READ_ONLY_TOOLS else null,
-            cliPermission = if (forceReadOnly) CliPermissionPolicy.PLAN else null,
+            cliPermission = if (forceReadOnly) CliPermissionPolicy.PLAN else CliPermissionPolicy.YOLO,
         )
     }
 
@@ -55,6 +55,7 @@ public object LoopPresets {
         modelSpec: String? = null,
         maxIterations: Int = 10,
         verifierCommand: String? = null,
+        discoveredRoles: Map<String, RoleSpec> = emptyMap(),
     ): LoopPlan {
         val cleanRoles = roleIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty {
             listOf("planner", "coder")
@@ -76,11 +77,12 @@ public object LoopPresets {
             val isLast = idx == cleanRoles.lastIndex
             val isReviewer = rid.contains("review", ignoreCase = true) ||
                 rid.contains("audit", ignoreCase = true)
+            val hasRolePrompt = !rolesMap[rid]?.systemPrompt.isNullOrBlank() ||
+                !discoveredRoles[rid]?.systemPrompt.isNullOrBlank()
             val stepPrompt = when {
-                // Built-in planner & coder carry their authoritative instructions in role.systemPrompt;
-                // leaving promptTemplate blank eliminates 100% duplicate prompt text while staying clean in Studio.
-                rid.equals("planner", ignoreCase = true) -> ""
-                rid.equals("coder", ignoreCase = true) -> ""
+                // Built-in planner/coder and custom role cards carrying authoritative systemPrompt
+                // leave promptTemplate blank to inherit cleanly without duplicate/boilerplate prompt text.
+                hasRolePrompt -> ""
                 isReviewer -> S.loopDefaultReadOnlyStepPrompt(rid)
                 else -> S.loopPresetRingStageStepPrompt(rid)
             }

@@ -546,6 +546,8 @@ public class StreamableHttpTransport(
         if (getStreamJob?.isActive == true) return
         getStreamJob = scope.launch {
             var attempt = 0
+            var totalSuccessfulReconnects = 0
+            val maxSuccessfulReconnects = 64
             var retriedGetAuth = false
             while (!closed && !getStreamDisabled) {
                 var receivedEvents = 0
@@ -609,6 +611,11 @@ public class StreamableHttpTransport(
                     if (closed || getStreamDisabled) break
                     if (connected && receivedEvents > 0) {
                         attempt = 0
+                        totalSuccessfulReconnects++
+                        if (totalSuccessfulReconnects > maxSuccessfulReconnects) {
+                            getStreamDisabled = true
+                            break
+                        }
                         val waitMs = max(serverRetryMs ?: 0L, options.reconnect.initialDelayMs)
                         if (waitMs > 0L) delay(waitMs)
                     } else {

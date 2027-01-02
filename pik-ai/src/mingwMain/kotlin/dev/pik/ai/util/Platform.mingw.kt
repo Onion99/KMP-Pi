@@ -27,18 +27,23 @@ import kotlin.native.ref.createCleaner
 private const val WINDOWS_TO_UNIX_EPOCH_HUNDRED_NS: Long = 116_444_736_000_000_000L
 
 internal actual fun createNativeHttpClient(): HttpClient = HttpClient(WinHttp) {
+    followRedirects = false
     install(HttpTimeout) {
         requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
         socketTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
         connectTimeoutMillis = 30_000L
     }
     engine {
-        val proxyUrl = getEnv("HTTPS_PROXY")
-            ?: getEnv("https_proxy")
-            ?: getEnv("HTTP_PROXY")
-            ?: getEnv("http_proxy")
-        if (!proxyUrl.isNullOrBlank()) {
-            runCatching { proxy = ProxyBuilder.http(Url(proxyUrl.trim())) }
+        val noProxyAll = (getEnv("NO_PROXY") ?: getEnv("no_proxy"))
+            ?.split(',')?.any { it.trim() == "*" } == true
+        if (!noProxyAll) {
+            val proxyUrl = getEnv("HTTPS_PROXY")
+                ?: getEnv("https_proxy")
+                ?: getEnv("HTTP_PROXY")
+                ?: getEnv("http_proxy")
+            if (!proxyUrl.isNullOrBlank()) {
+                runCatching { proxy = ProxyBuilder.http(Url(proxyUrl.trim())) }
+            }
         }
     }
 }

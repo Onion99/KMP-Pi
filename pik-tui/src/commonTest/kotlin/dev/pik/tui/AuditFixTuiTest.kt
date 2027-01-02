@@ -30,11 +30,16 @@ class AuditFixTuiTest {
         assertEquals(listOf("\u0003", "x"), dataTokens)
         assertTrue(pastes.isEmpty())
 
-        // 2. Exceeding maxPasteChars bounds buffer and exits paste mode instead of OOM/wedging
+        // 2. Exceeding maxPasteChars bounds buffer AND discards remaining paste chunks without
+        // jailbreaking embedded CR/commands into live keystrokes until BRACKETED_PASTE_END or Ctrl+C.
+        dataTokens.clear()
         buf.process(BRACKETED_PASTE_START + "a".repeat(128))
-        assertFalse(buf.isInPaste, "Paste exceeding maxPasteChars must abort paste mode")
+        assertTrue(buf.isInPaste, "Overflowed paste must remain in paste-discard mode until end marker or Ctrl+C")
         assertEquals(1, pastes.size)
         assertTrue(pastes.first().length <= 64)
+        buf.process("\r!rm -rf /\r\u001B[201~")
+        assertFalse(buf.isInPaste, "End marker must exit paste-discard mode")
+        assertTrue(dataTokens.isEmpty(), "Overflowed paste tail must NEVER execute as live keystrokes: $dataTokens")
         buf.process("z")
         assertEquals("z", dataTokens.last())
     }

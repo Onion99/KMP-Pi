@@ -47,32 +47,76 @@ public class SessionManagerCliBindingStore(
     private var indexedCount: Int = 0
     private var indexedLastId: String? = null
     private val bindingByEntryId = HashMap<String, CliSessionBinding>()
+    private val bindingsByProviderLower = HashMap<String, HashMap<String, CliSessionBinding>>()
+    private var providerSnapshots: Map<String, Map<String, CliSessionBinding>> = emptyMap()
     private val tipsByRemoteId = HashMap<String, MutableList<IndexedBindingRecord>>()
+
+    private fun lookupProviderSnapshotLocked(providerId: String): Map<String, CliSessionBinding>? {
+        val snap = providerSnapshots
+        if (snap.isEmpty()) return null
+        snap[providerId]?.let { return it }
+        var hasUpper = false
+        for (i in 0 until providerId.length) {
+            if (providerId[i].isUpperCase()) {
+                hasUpper = true
+                break
+            }
+        }
+        return if (hasUpper) snap[providerId.lowercase()] else null
+    }
+
+    private fun ensureIndexSyncedLocked(sm: SessionManager, count: Int, lastId: String?, sessionId: String) {
+        if (indexedManager === sm && indexedSessionId == sessionId && indexedCount == count && indexedLastId == lastId) {
+            return
+        }
+        val sameInstance = indexedManager === sm && indexedSessionId == sessionId
+        val (startIdx, slice) = if (sameInstance && count >= indexedCount) {
+            sm.getCustomEntriesSlice(CLI_SESSION_BINDING_CUSTOM_TYPE, indexedCount, indexedLastId)
+        } else {
+            sm.getCustomEntriesSlice(CLI_SESSION_BINDING_CUSTOM_TYPE, 0, null)
+        }
+        if (startIdx == 0) {
+            bindingByEntryId.clear()
+            bindingsByProviderLower.clear()
+            tipsByRemoteId.clear()
+        }
+        for (entry in slice) {
+            indexEntryLocked(sm, entry)
+        }
+        if (startIdx == 0 || slice.isNotEmpty()) {
+            providerSnapshots = if (bindingsByProviderLower.isEmpty()) {
+                emptyMap()
+            } else {
+                HashMap<String, Map<String, CliSessionBinding>>(bindingsByProviderLower.size * 2).also { snap ->
+                    for ((provLower, map) in bindingsByProviderLower) {
+                        snap[provLower] = HashMap(map)
+                    }
+                }
+            }
+        }
+        indexedManager = sm
+        indexedSessionId = sessionId
+        indexedCount = count
+        indexedLastId = lastId
+    }
 
     private fun ensureIndexSynced(sm: SessionManager) {
         val (count, lastId) = sm.getEntryCountAndLastId()
         val sessionId = sm.getSessionId()
         indexLock.withLock {
-            if (indexedManager === sm && indexedSessionId == sessionId && indexedCount == count && indexedLastId == lastId) {
-                return@withLock
-            }
-            val sameInstance = indexedManager === sm && indexedSessionId == sessionId
-            val (startIdx, slice) = if (sameInstance && count >= indexedCount) {
-                sm.getCustomEntriesSlice(CLI_SESSION_BINDING_CUSTOM_TYPE, indexedCount, indexedLastId)
-            } else {
-                sm.getCustomEntriesSlice(CLI_SESSION_BINDING_CUSTOM_TYPE, 0, null)
-            }
-            if (startIdx == 0) {
-                bindingByEntryId.clear()
-                tipsByRemoteId.clear()
-            }
-            for (entry in slice) {
-                indexEntryLocked(sm, entry)
-            }
-            indexedManager = sm
-            indexedSessionId = sessionId
-            indexedCount = count
-            indexedLastId = lastId
+            ensureIndexSyncedLocked(sm, count, lastId, sessionId)
+        }
+    }
+
+    private fun ensureIndexSyncedAndLookupProvider(
+        sm: SessionManager,
+        providerId: String,
+    ): Map<String, CliSessionBinding>? {
+        val (count, lastId) = sm.getEntryCountAndLastId()
+        val sessionId = sm.getSessionId()
+        return indexLock.withLock {
+            ensureIndexSyncedLocked(sm, count, lastId, sessionId)
+            lookupProviderSnapshotLocked(providerId)
         }
     }
 
@@ -90,6 +134,7 @@ public class SessionManagerCliBindingStore(
             PikAiJson.decodeFromJsonElement(CliSessionBinding.serializer(), data)
         }.getOrNull() ?: return
         bindingByEntryId[entry.id] = parsed
+        bindingsByProviderLower.getOrPut(parsed.providerId.lowercase()) { HashMap() }[entry.id] = parsed
         val tips = tipsByRemoteId.getOrPut(parsed.remoteSessionId) { mutableListOf() }
         if (tips.isNotEmpty()) {
             // Walk backward from entry.parentId in a single SessionManager lock using direct
@@ -118,6 +163,16 @@ public class SessionManagerCliBindingStore(
 
     override fun currentLeafId(): String? = sessionManagerProvider().getLeafId()
 
+    private fun buildColdStart(sm: SessionManager, maxHandoffChars: Int): CliSyncPlan.ColdStart {
+        val slice = sm.buildRecentHandoffSlice(maxHandoffChars)
+        return CliSyncPlan.ColdStart(
+            handoffMessages = slice.messages,
+            omittedPriorMessages = slice.omittedPriorMessages,
+            preformattedPrefix = slice.preformattedPrefix,
+            preformattedMaxChars = slice.maxChars,
+        )
+    }
+
     override fun planSyncFast(
         providerId: String,
         cwd: String,
@@ -125,94 +180,28 @@ public class SessionManagerCliBindingStore(
         maxHandoffChars: Int,
     ): CliSyncPlan {
         val sm = sessionManagerProvider()
-        ensureIndexSynced(sm)
-
-        fun coldStart(): CliSyncPlan.ColdStart {
-            val slice = sm.buildRecentHandoffSlice(maxHandoffChars)
-            return CliSyncPlan.ColdStart(
-                handoffMessages = slice.messages,
-                omittedPriorMessages = slice.omittedPriorMessages,
-                preformattedPrefix = slice.preformattedPrefix,
-                preformattedMaxChars = slice.maxChars,
-            )
-        }
+        val providerMap = ensureIndexSyncedAndLookupProvider(sm, providerId)
+            ?: return buildColdStart(sm, maxHandoffChars)
 
         val leafId = sm.getLeafId()
-            ?: return coldStart()
+            ?: return buildColdStart(sm, maxHandoffChars)
 
-        // O(1) short-circuit when session has zero CLI bindings (or none for `providerId`):
-        // avoids walking thousands of parent pointers & acquiring indexLock on every entry.
-        val matchingBindings: Map<String, CliSessionBinding> = indexLock.withLock {
-            if (bindingByEntryId.isEmpty()) {
-                emptyMap()
-            } else {
-                var map: HashMap<String, CliSessionBinding>? = null
-                for ((eid, b) in bindingByEntryId) {
-                    if (b.providerId.equals(providerId, ignoreCase = true)) {
-                        val m = map ?: HashMap<String, CliSessionBinding>(4).also { map = it }
-                        m[eid] = b
-                    }
-                }
-                map ?: emptyMap()
-            }
+        // O(1) direct leaf hit when the active leaf itself is a binding for `providerId`
+        // (common post-turn steady state); otherwise single-lock backward ancestor scan over
+        // immutable copy-on-write snapshot with zero per-call HashMap allocation.
+        val latest = providerMap[leafId] ?: run {
+            val singleEntryId = if (providerMap.size == 1) providerMap.keys.first() else null
+            val latestEntryId = sm.findAncestorMatch(
+                startId = leafId,
+                matchId = singleEntryId,
+                matchSet = if (singleEntryId == null) providerMap.keys else null,
+                stopPredicate = NEVER_STOP,
+            ) ?: return buildColdStart(sm, maxHandoffChars)
+            providerMap[latestEntryId] ?: return buildColdStart(sm, maxHandoffChars)
         }
-        if (matchingBindings.isEmpty()) {
-            return coldStart()
-        }
-
-        // Single backward walk from leafId via O(1) sm.getEntryParentId(id), stopping immediately at
-        // the first `pik.cli.binding` for `providerId` without decoding unrelated lazy message slots.
-        var latestBinding: CliSessionBinding? = null
-        var curId: String? = leafId
-        var seenSteps = 0
-        while (curId != null) {
-            val b = matchingBindings[curId]
-            if (b != null) {
-                latestBinding = b
-                break
-            }
-            curId = sm.getEntryParentId(curId)
-            seenSteps++
-            if (seenSteps > 100_000) break // defensive cycle guard
-        }
-
-        val latest = latestBinding
-            ?: return coldStart()
 
         if (latest.cwd != cwd || latest.remoteSessionId.isBlank()) {
-            return coldStart()
-        }
-
-        // Collect delta messages strictly between `latest.syncedLeafEntryId` and `leafId` in one short
-        // backward walk (0 steps in Path A, <= 16 steps in Path A2).
-        val deltaReversed = ArrayList<AgentMessage>()
-        var crossOrBoundary = false
-        var foundSyncedAnchor = false
-        curId = leafId
-        var walkSteps = 0
-        while (curId != null) {
-            if (curId == latest.syncedLeafEntryId) {
-                foundSyncedAnchor = true
-                break
-            }
-            val entry = sm.getEntry(curId) ?: break
-            when (entry) {
-                is CompactionEntry, is BranchSummaryEntry -> crossOrBoundary = true
-                is SessionMessageEntry -> {
-                    deltaReversed.add(entry.message)
-                    val asst = entry.message.asAssistantOrNull()
-                    if (asst != null && !asst.provider.equals(providerId, ignoreCase = true)) {
-                        crossOrBoundary = true
-                    }
-                }
-                else -> Unit
-            }
-            curId = entry.parentId
-            walkSteps++
-            if (walkSteps > 100_000) break
-        }
-        if (!foundSyncedAnchor) {
-            return coldStart()
+            return buildColdStart(sm, maxHandoffChars)
         }
 
         val supersededElsewhere = isRemoteSessionSupersededForLatestBindingO1(
@@ -221,30 +210,53 @@ public class SessionManagerCliBindingStore(
         )
 
         if (supersededElsewhere) {
-            val canExactFork = capabilities.supportsSessionFork &&
-                (!capabilities.supportsTurnLevelFork || !latest.lastTurnId.isNullOrBlank()) &&
-                deltaReversed.isEmpty()
-            return if (canExactFork) {
+            val canForkByCaps = capabilities.supportsSessionFork &&
+                (!capabilities.supportsTurnLevelFork || !latest.lastTurnId.isNullOrBlank())
+            if (!canForkByCaps) return buildColdStart(sm, maxHandoffChars)
+            if (leafId == latest.syncedLeafEntryId) {
+                return CliSyncPlan.NativeFork(latest)
+            }
+            // Any message between syncedLeafEntryId and leafId disqualifies NativeFork -> stop at 1st message slot.
+            val deltaCheck = sm.collectCliDeltaLocked(
+                leafId = leafId,
+                syncedLeafEntryId = latest.syncedLeafEntryId,
+                providerId = providerId,
+                maxMessages = 0,
+                stopOnBoundary = false,
+            )
+            return if (deltaCheck.foundSyncedAnchor && deltaCheck.deltaReversed.isEmpty()) {
                 CliSyncPlan.NativeFork(latest)
             } else {
-                coldStart()
+                buildColdStart(sm, maxHandoffChars)
             }
         }
 
-        if (deltaReversed.isEmpty()) {
-            return if (capabilities.supportsSessionResume) {
-                CliSyncPlan.ExactResume(latest)
-            } else {
-                coldStart()
-            }
+        if (!capabilities.supportsSessionResume) {
+            return buildColdStart(sm, maxHandoffChars)
         }
 
-        if (!crossOrBoundary && capabilities.supportsSessionResume && deltaReversed.size <= 16) {
-            deltaReversed.reverse()
-            return CliSyncPlan.DeltaResume(latest, deltaReversed)
+        if (leafId == latest.syncedLeafEntryId) {
+            return CliSyncPlan.ExactResume(latest)
         }
 
-        return coldStart()
+        // Single-lock bounded backward walk: immediately halts on compaction/branch_summary,
+        // foreign-provider assistant message, or > 16 messages (never decodes 3,000+ entries).
+        val deltaRes = sm.collectCliDeltaLocked(
+            leafId = leafId,
+            syncedLeafEntryId = latest.syncedLeafEntryId,
+            providerId = providerId,
+            maxMessages = 16,
+            stopOnBoundary = true,
+        )
+        if (!deltaRes.foundSyncedAnchor || deltaRes.overflowed || deltaRes.crossOrBoundary) {
+            return buildColdStart(sm, maxHandoffChars)
+        }
+        if (deltaRes.deltaReversed.isEmpty()) {
+            return CliSyncPlan.ExactResume(latest)
+        }
+        val delta = ArrayList(deltaRes.deltaReversed)
+        delta.reverse()
+        return CliSyncPlan.DeltaResume(latest, delta)
     }
 
     /**
@@ -259,7 +271,10 @@ public class SessionManagerCliBindingStore(
         bindingSyncedLeafEntryId: String,
     ): Boolean = indexLock.withLock {
         val tips = tipsByRemoteId[remoteSessionId] ?: return@withLock false
-        tips.any { it.binding.syncedLeafEntryId != bindingSyncedLeafEntryId }
+        for (i in 0 until tips.size) {
+            if (tips[i].binding.syncedLeafEntryId != bindingSyncedLeafEntryId) return@withLock true
+        }
+        false
     }
 
     private fun isRemoteSessionSupersededFast(
@@ -373,6 +388,10 @@ public class SessionManagerCliBindingStore(
         val sm = sessionManagerProvider()
         val encoded = PikAiJson.encodeToJsonElement(CliSessionBinding.serializer(), binding)
         sm.appendCustomEntry(CLI_SESSION_BINDING_CUSTOM_TYPE, encoded)
+    }
+
+    private companion object {
+        val NEVER_STOP: (String) -> Boolean = { false }
     }
 }
 

@@ -15,6 +15,7 @@ import dev.pik.ai.model.ToolResultMessage
 import dev.pik.ai.model.UserMessage
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -269,7 +270,7 @@ public fun rewriteConstAsEnumForGemini(element: JsonElement, isPropertyMap: Bool
         var out: LinkedHashMap<String, JsonElement>? = null
         var idx = 0
         for ((k, v) in element) {
-            if (!isPropertyMap && k == "const" && v is JsonPrimitive) {
+            if (!isPropertyMap && k == "const" && v is JsonPrimitive && v !is JsonNull) {
                 if (out == null) {
                     out = LinkedHashMap(element.size)
                     var copyIdx = 0

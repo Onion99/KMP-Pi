@@ -895,8 +895,10 @@ public class McpClient(
     }
 
     private fun markClosed() {
+        var oldTransport: McpTransport? = null
         val (toFail, jobsToCancel) = stateLock.withLock {
             _state = McpClientState.CLOSED
+            oldTransport = transport
             transport = null
             val pendingList = pending.values.toList()
             pending.clear()
@@ -912,6 +914,13 @@ public class McpClient(
             req.deferred.completeExceptionally(err)
         }
         emitCloseOnce()
+        val t = oldTransport
+        if (t != null) {
+            // Ensure underlying stdio child process / HTTP client is reaped even on natural EOF.
+            options.scope.launch(NonCancellable) {
+                runCatching { t.close() }
+            }
+        }
         clientJob.cancel()
     }
 

@@ -142,7 +142,21 @@ public interface ProcessExecutor {
         fun quoteToken(tok: String): String {
             require('\u0000' !in tok) { "NUL byte not permitted in executeDirect arguments" }
             return if (win) {
-                "'" + tok.replace("'", "''") + "'"
+                // Windows PowerShell 5.1 treats Unicode curly single quotes (U+2018..U+201B) identically
+                // to ASCII '\'' as single-quoted string delimiters; double all five to prevent injection.
+                val sb = StringBuilder(tok.length + 4)
+                sb.append('\'')
+                for (c in tok) {
+                    when (c) {
+                        '\'', '\u2018', '\u2019', '\u201A', '\u201B' -> {
+                            sb.append(c)
+                            sb.append(c)
+                        }
+                        else -> sb.append(c)
+                    }
+                }
+                sb.append('\'')
+                sb.toString()
             } else {
                 "'" + tok.replace("'", "'\"'\"'") + "'"
             }

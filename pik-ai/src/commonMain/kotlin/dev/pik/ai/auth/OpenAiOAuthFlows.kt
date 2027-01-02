@@ -94,7 +94,7 @@ public class OpenAiChatGptOAuthHandler(
         val callbackHost = getEnv("PIK_OAUTH_CALLBACK_HOST")?.takeIf { it.isNotBlank() } ?: "127.0.0.1"
 
         val callbackServer = if (enableLocalCallbackServer) {
-            try {
+            runCatching {
                 startOAuthCallbackServer(
                     providerName = "OpenAI",
                     host = callbackHost,
@@ -102,13 +102,7 @@ public class OpenAiChatGptOAuthHandler(
                     path = CHATGPT_CALLBACK_PATH,
                     expectedState = state,
                 )
-            } catch (e: Throwable) {
-                throw IllegalStateException(
-                    "Could not start OAuth callback server on $callbackHost:$CHATGPT_CALLBACK_PORT (${e.message}). " +
-                        "Port $CHATGPT_CALLBACK_PORT may be in use by another unfinished login or Codex CLI.",
-                    e,
-                )
-            }
+            }.getOrNull()
         } else {
             null
         }

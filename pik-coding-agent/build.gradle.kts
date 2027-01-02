@@ -569,3 +569,18 @@ tasks.register<JavaExec>("benchCliContext") {
         providers.gradleProperty("benchWarmup").getOrElse("2"),
     )
 }
+
+tasks.register<JavaExec>("benchAudit") {
+    group = "verification"
+    description = "Run vetted JVM benchmark suite across all 5 KMP-Pi audit performance axes"
+    dependsOn("jvmTestClasses")
+    val jvmTestComp = kotlin.jvm().compilations.getByName("test")
+    classpath = files(jvmTestComp.output.allOutputs, jvmTestComp.runtimeDependencyFiles)
+    mainClass.set("dev.pik.coding.AuditPerformanceBenchmark")
+    args = listOf(
+        providers.gradleProperty("benchLabel").getOrElse("baseline"),
+        providers.gradleProperty("benchRuns").getOrElse("7"),
+        providers.gradleProperty("benchWarmup").getOrElse("2"),
+        providers.gradleProperty("benchFilter").getOrElse("all"),
+    )
+}

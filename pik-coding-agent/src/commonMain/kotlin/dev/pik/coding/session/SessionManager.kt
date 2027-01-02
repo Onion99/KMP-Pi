@@ -3,11 +3,14 @@ package dev.pik.coding.session
 import dev.pik.agent.AgentMessage
 import dev.pik.agent.asAssistantOrNull
 import dev.pik.agent.asLlmOrNull
+import dev.pik.agent.asToolResultOrNull
 import dev.pik.agent.asUserOrNull
 import dev.pik.agent.toAgentMessage
 import dev.pik.ai.model.AssistantMessage
 import dev.pik.ai.model.PikAiJson
 import dev.pik.ai.model.SystemMessage
+import dev.pik.ai.model.TextContent
+import dev.pik.ai.model.ToolCall
 import dev.pik.ai.model.ToolResultMessage
 import dev.pik.ai.model.Usage
 import dev.pik.ai.model.UserMessage
@@ -35,6 +38,7 @@ import dev.pik.coding.platform.expandHomePath
 import dev.pik.coding.platform.needsLineSeparator
 import dev.pik.coding.platform.persistentAppendFiles
 import dev.pik.coding.platform.positionedFiles
+import dev.pik.coding.platform.streamingPrivateFiles
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.coding.platform.resolveAgentDir
 import kotlinx.serialization.Serializable
@@ -59,10 +63,12 @@ public class SessionManager private constructor(
         val id: String,
         val parentId: String?,
         val type: String,
+        val timestamp: String = "",
         val customType: String? = null,
         val messageRole: String? = null,
         val rawLine: String? = null,
         val statsFastPathSafe: Boolean = false,
+        val hasUsageField: Boolean = false,
         var decoded: SessionEntry? = null,
         var invalid: Boolean = false,
         var parentSlot: EntrySlot? = null,
@@ -117,6 +123,7 @@ public class SessionManager private constructor(
             is LabelEntry -> "label"
             is SessionInfoEntry -> "session_info"
         },
+        timestamp = entry.timestamp,
         customType = (entry as? CustomEntry)?.customType,
         messageRole = (entry as? SessionMessageEntry)?.message?.role,
         rawLine = null,
@@ -131,7 +138,12 @@ public class SessionManager private constructor(
             return null
         }
         val parsed = runCatching {
-            PikAiJson.decodeFromString(FileEntry.serializer(), raw) as? SessionEntry
+            when (slot.type) {
+                "message" -> PikAiJson.decodeFromString(SessionMessageEntry.serializer(), raw)
+                "custom" -> PikAiJson.decodeFromString(CustomEntry.serializer(), raw)
+                "usage" -> PikAiJson.decodeFromString(UsageEntry.serializer(), raw)
+                else -> PikAiJson.decodeFromString(FileEntry.serializer(), raw) as? SessionEntry
+            }
         }.getOrNull()
         if (parsed == null) {
             slot.invalid = true
@@ -197,6 +209,129 @@ public class SessionManager private constructor(
         null
     }
 
+    internal class CliDeltaResult(
+        val foundSyncedAnchor: Boolean,
+        val crossOrBoundary: Boolean,
+        val overflowed: Boolean,
+        val deltaReversed: List<AgentMessage>,
+    ) {
+        companion object {
+            val EMPTY_FOUND: CliDeltaResult = CliDeltaResult(
+                foundSyncedAnchor = true,
+                crossOrBoundary = false,
+                overflowed = false,
+                deltaReversed = emptyList(),
+            )
+            val NOT_FOUND: CliDeltaResult = CliDeltaResult(
+                foundSyncedAnchor = false,
+                crossOrBoundary = false,
+                overflowed = false,
+                deltaReversed = emptyList(),
+            )
+            val BOUNDARY_HIT: CliDeltaResult = CliDeltaResult(
+                foundSyncedAnchor = false,
+                crossOrBoundary = true,
+                overflowed = false,
+                deltaReversed = emptyList(),
+            )
+            val OVERFLOWED: CliDeltaResult = CliDeltaResult(
+                foundSyncedAnchor = false,
+                crossOrBoundary = false,
+                overflowed = true,
+                deltaReversed = emptyList(),
+            )
+        }
+    }
+
+    /**
+     * Single-lock bounded backward walk collecting message entries strictly between
+     * [syncedLeafEntryId] and [leafId] via direct [EntrySlot.parentSlot] pointers.
+     * Immediately halts when a compaction/branch_summary boundary, foreign-provider assistant
+     * message, or [maxMessages] overflow is encountered without decoding older entries.
+     */
+    internal fun collectCliDeltaLocked(
+        leafId: String,
+        syncedLeafEntryId: String,
+        providerId: String,
+        maxMessages: Int,
+        stopOnBoundary: Boolean,
+    ): CliDeltaResult = lock.withLock {
+        var deltaReversed: ArrayList<AgentMessage>? = null
+        var crossOrBoundary = false
+        var cur: EntrySlot? = slotById[leafId]
+        var steps = 0
+        val maxSteps = slots.size + 1
+        while (cur != null && steps <= maxSteps) {
+            if (cur.id == syncedLeafEntryId) {
+                val list = deltaReversed
+                return@withLock if (list == null && !crossOrBoundary) {
+                    CliDeltaResult.EMPTY_FOUND
+                } else {
+                    CliDeltaResult(
+                        foundSyncedAnchor = true,
+                        crossOrBoundary = crossOrBoundary,
+                        overflowed = false,
+                        deltaReversed = list ?: emptyList(),
+                    )
+                }
+            }
+            if (cur.invalid) {
+                return@withLock if (!crossOrBoundary && deltaReversed == null) {
+                    CliDeltaResult.NOT_FOUND
+                } else {
+                    CliDeltaResult(false, crossOrBoundary, false, deltaReversed ?: emptyList())
+                }
+            }
+            when (cur.type) {
+                "compaction", "branch_summary" -> {
+                    crossOrBoundary = true
+                    if (stopOnBoundary) {
+                        return@withLock if (deltaReversed == null) {
+                            CliDeltaResult.BOUNDARY_HIT
+                        } else {
+                            CliDeltaResult(false, crossOrBoundary = true, overflowed = false, deltaReversed)
+                        }
+                    }
+                }
+                "message" -> {
+                    val currentSize = deltaReversed?.size ?: 0
+                    if (currentSize >= maxMessages) {
+                        return@withLock if (!crossOrBoundary && deltaReversed == null) {
+                            CliDeltaResult.OVERFLOWED
+                        } else {
+                            CliDeltaResult(false, crossOrBoundary, overflowed = true, deltaReversed ?: emptyList())
+                        }
+                    }
+                    val entry = decodeSlotOrNullLocked(cur) as? SessionMessageEntry
+                        ?: return@withLock if (!crossOrBoundary && deltaReversed == null) {
+                            CliDeltaResult.NOT_FOUND
+                        } else {
+                            CliDeltaResult(false, crossOrBoundary, false, deltaReversed ?: emptyList())
+                        }
+                    val list = deltaReversed ?: ArrayList<AgentMessage>(minOf(maxMessages + 1, 17)).also {
+                        deltaReversed = it
+                    }
+                    list.add(entry.message)
+                    val asst = entry.message.asAssistantOrNull()
+                    if (asst != null && !asst.provider.equals(providerId, ignoreCase = true)) {
+                        crossOrBoundary = true
+                        if (stopOnBoundary) {
+                            return@withLock CliDeltaResult(false, crossOrBoundary = true, overflowed = false, list)
+                        }
+                    }
+                }
+                else -> Unit
+            }
+            cur = cur.parentSlot ?: cur.parentId?.let { slotById[it] }
+            steps++
+        }
+        if (!crossOrBoundary && deltaReversed == null) {
+            CliDeltaResult.NOT_FOUND
+        } else {
+            CliDeltaResult(false, crossOrBoundary, false, deltaReversed ?: emptyList())
+        }
+    }
+
     internal fun getCustomEntriesSlice(
         customType: String,
         fromIndex: Int,
@@ -250,8 +385,7 @@ public class SessionManager private constructor(
                         }
                     }
                     "toolResult" -> {
-                        val raw = slot.rawLine
-                        if (slot.statsFastPathSafe && raw != null && !raw.contains("\"usage\"")) {
+                        if (slot.statsFastPathSafe && !slot.hasUsageField) {
                             onToolResultNoUsage()
                         } else {
                             decodeSlotOrNullLocked(slot)?.let(onDecodedEntry)
@@ -579,10 +713,12 @@ public class SessionManager private constructor(
                 id = src.id,
                 parentId = src.parentId,
                 type = src.type,
+                timestamp = src.timestamp,
                 customType = src.customType,
                 messageRole = src.messageRole,
                 rawLine = src.rawLine,
                 statsFastPathSafe = src.statsFastPathSafe,
+                hasUsageField = src.hasUsageField,
                 decoded = src.decoded,
                 invalid = src.invalid,
             )
@@ -625,39 +761,89 @@ public class SessionManager private constructor(
 
     /** Build a tree view of all entries in this session (iterative + cycle-safe). */
     public fun getTree(): List<SessionTreeNode> = lock.withLock {
-        val childrenMap = LinkedHashMap<String?, MutableList<EntrySlot>>()
-        for (slot in slots) {
-            childrenMap.getOrPut(slot.parentId) { mutableListOf() }.add(slot)
+        val n = slots.size
+        if (n == 0) return@withLock emptyList()
+        if (isLinearSlots) {
+            var childNode: SessionTreeNode? = null
+            for (i in n - 1 downTo 0) {
+                val slot = slots[i]
+                val decodedEntry = decodeSlotOrNullLocked(slot) ?: continue
+                val lbl = labelsById[slot.id]
+                childNode = SessionTreeNode(
+                    entry = decodedEntry,
+                    children = if (childNode != null) listOf(childNode) else emptyList(),
+                    label = lbl?.first,
+                    labelTimestamp = lbl?.second,
+                )
+            }
+            return@withLock if (childNode != null) listOf(childNode) else emptyList()
         }
-        val roots = slots.filter { it.parentId == null || it.parentId !in slotById }
-        val visited = HashSet<String>(slots.size * 2)
-        val built = HashMap<String, List<SessionTreeNode>>(slots.size * 2)
-        val stack = ArrayDeque<Pair<EntrySlot, Boolean>>()
 
-        for (i in roots.lastIndex downTo 0) {
-            val root = roots[i]
-            if (visited.add(root.id)) {
-                stack.addLast(root to false)
+        val indexById = HashMap<String, Int>(n * 2)
+        for (i in 0 until n) indexById[slots[i].id] = i
+        val childrenIdx = arrayOfNulls<MutableList<Int>>(n)
+        val rootIndices = ArrayList<Int>(4)
+        for (i in 0 until n) {
+            val pid = slots[i].parentId
+            val pIdx = if (pid != null) indexById[pid] else null
+            if (pIdx == null) {
+                rootIndices.add(i)
+            } else {
+                val list = childrenIdx[pIdx] ?: ArrayList<Int>(2).also { childrenIdx[pIdx] = it }
+                list.add(i)
             }
         }
-        while (stack.isNotEmpty()) {
-            val (slot, expanded) = stack.removeLast()
-            if (!expanded) {
-                stack.addLast(slot to true)
-                val kids = childrenMap[slot.id]
+
+        val visited = BooleanArray(n)
+        val built = arrayOfNulls<List<SessionTreeNode>>(n)
+        val stackIdx = IntArray(n * 2)
+        val stackExp = BooleanArray(n * 2)
+        var sp = 0
+        for (i in rootIndices.lastIndex downTo 0) {
+            val r = rootIndices[i]
+            if (!visited[r]) {
+                visited[r] = true
+                stackIdx[sp] = r
+                stackExp[sp] = false
+                sp++
+            }
+        }
+        while (sp > 0) {
+            sp--
+            val idx = stackIdx[sp]
+            if (!stackExp[sp]) {
+                stackIdx[sp] = idx
+                stackExp[sp] = true
+                sp++
+                val kids = childrenIdx[idx]
                 if (kids != null) {
-                    for (i in kids.lastIndex downTo 0) {
-                        val child = kids[i]
-                        if (visited.add(child.id)) {
-                            stack.addLast(child to false)
+                    for (k in kids.lastIndex downTo 0) {
+                        val c = kids[k]
+                        if (!visited[c]) {
+                            visited[c] = true
+                            stackIdx[sp] = c
+                            stackExp[sp] = false
+                            sp++
                         }
                     }
                 }
             } else {
-                val lbl = labelsById[slot.id]
-                val kidNodes = childrenMap[slot.id].orEmpty().flatMap { built[it.id].orEmpty() }
+                val slot = slots[idx]
+                val kids = childrenIdx[idx]
+                val kidNodes: List<SessionTreeNode> = if (kids == null || kids.isEmpty()) {
+                    emptyList()
+                } else if (kids.size == 1) {
+                    built[kids[0]] ?: emptyList()
+                } else {
+                    val out = ArrayList<SessionTreeNode>(kids.size)
+                    for (k in kids) {
+                        built[k]?.let(out::addAll)
+                    }
+                    out
+                }
                 val decodedEntry = decodeSlotOrNullLocked(slot)
-                built[slot.id] = if (decodedEntry != null) {
+                built[idx] = if (decodedEntry != null) {
+                    val lbl = labelsById[slot.id]
                     listOf(
                         SessionTreeNode(
                             entry = decodedEntry,
@@ -671,7 +857,229 @@ public class SessionManager private constructor(
                 }
             }
         }
-        roots.flatMap { built[it.id].orEmpty() }
+        if (rootIndices.size == 1) {
+            built[rootIndices[0]] ?: emptyList()
+        } else {
+            val res = ArrayList<SessionTreeNode>(rootIndices.size)
+            for (r in rootIndices) built[r]?.let(res::addAll)
+            res
+        }
+    }
+
+    /**
+     * Builds a lightweight metadata-only tree for interactive `/tree` navigation without decoding
+     * full JSON payloads on lazy slots. Extracts bounded previews directly from raw JSONL lines.
+     */
+    public fun getTreeSummaries(previewLimit: Int = 160): List<SessionTreeSummaryNode> = lock.withLock {
+        val n = slots.size
+        if (n == 0) return@withLock emptyList()
+
+        fun buildSummary(slot: EntrySlot, kids: List<SessionTreeSummaryNode>): SessionTreeSummaryNode? {
+            if (slot.invalid) return null
+            val lbl = labelsById[slot.id]
+            val decoded = slot.decoded
+            val preview = if (decoded != null) {
+                buildDecodedEntryPreview(decoded, previewLimit)
+            } else {
+                buildLazySlotPreview(slot, previewLimit)
+            }
+            val ts = decoded?.timestamp ?: slot.timestamp
+            return SessionTreeSummaryNode(
+                id = slot.id,
+                parentId = slot.parentId,
+                timestamp = ts,
+                preview = preview,
+                children = kids,
+                label = lbl?.first,
+                labelTimestamp = lbl?.second,
+            )
+        }
+
+        if (isLinearSlots) {
+            var childNode: SessionTreeSummaryNode? = null
+            for (i in n - 1 downTo 0) {
+                val node = buildSummary(slots[i], if (childNode != null) listOf(childNode) else emptyList())
+                if (node != null) childNode = node
+            }
+            return@withLock if (childNode != null) listOf(childNode) else emptyList()
+        }
+
+        val indexById = HashMap<String, Int>(n * 2)
+        for (i in 0 until n) indexById[slots[i].id] = i
+        val childrenIdx = arrayOfNulls<MutableList<Int>>(n)
+        val rootIndices = ArrayList<Int>(4)
+        for (i in 0 until n) {
+            val pid = slots[i].parentId
+            val pIdx = if (pid != null) indexById[pid] else null
+            if (pIdx == null) {
+                rootIndices.add(i)
+            } else {
+                val list = childrenIdx[pIdx] ?: ArrayList<Int>(2).also { childrenIdx[pIdx] = it }
+                list.add(i)
+            }
+        }
+        val visited = BooleanArray(n)
+        val built = arrayOfNulls<List<SessionTreeSummaryNode>>(n)
+        val stackIdx = IntArray(n * 2)
+        val stackExp = BooleanArray(n * 2)
+        var sp = 0
+        for (i in rootIndices.lastIndex downTo 0) {
+            val r = rootIndices[i]
+            if (!visited[r]) {
+                visited[r] = true
+                stackIdx[sp] = r
+                stackExp[sp] = false
+                sp++
+            }
+        }
+        while (sp > 0) {
+            sp--
+            val idx = stackIdx[sp]
+            if (!stackExp[sp]) {
+                stackIdx[sp] = idx
+                stackExp[sp] = true
+                sp++
+                val kids = childrenIdx[idx]
+                if (kids != null) {
+                    for (k in kids.lastIndex downTo 0) {
+                        val c = kids[k]
+                        if (!visited[c]) {
+                            visited[c] = true
+                            stackIdx[sp] = c
+                            stackExp[sp] = false
+                            sp++
+                        }
+                    }
+                }
+            } else {
+                val kids = childrenIdx[idx]
+                val kidNodes: List<SessionTreeSummaryNode> = if (kids == null || kids.isEmpty()) {
+                    emptyList()
+                } else if (kids.size == 1) {
+                    built[kids[0]] ?: emptyList()
+                } else {
+                    val out = ArrayList<SessionTreeSummaryNode>(kids.size)
+                    for (k in kids) built[k]?.let(out::addAll)
+                    out
+                }
+                val node = buildSummary(slots[idx], kidNodes)
+                built[idx] = if (node != null) listOf(node) else kidNodes
+            }
+        }
+        if (rootIndices.size == 1) {
+            built[rootIndices[0]] ?: emptyList()
+        } else {
+            val res = ArrayList<SessionTreeSummaryNode>(rootIndices.size)
+            for (r in rootIndices) built[r]?.let(res::addAll)
+            res
+        }
+    }
+
+    private fun buildDecodedEntryPreview(entry: SessionEntry, limit: Int): String = when (entry) {
+        is CustomEntry -> entry.customType.take(limit)
+        is CustomMessageEntry -> "${entry.customType}: ${extractBlocksPreview(entry.content, limit)}".take(limit)
+        is CompactionEntry -> "compaction (${entry.tokensBefore} tok): ${entry.summary}".take(limit)
+        is BranchSummaryEntry -> "branch summary: ${entry.summary}".take(limit)
+        is ModelChangeEntry -> "model ${entry.provider}/${entry.modelId}".take(limit)
+        is ThinkingLevelChangeEntry -> "thinking ${entry.thinkingLevel}".take(limit)
+        is SessionMessageEntry -> {
+            val message = entry.message
+            val user = message.asUserOrNull()
+            val asst = message.asAssistantOrNull()
+            val tr = message.asToolResultOrNull()
+            val body = when {
+                user != null -> extractBlocksPreview(user.content, limit)
+                asst != null -> {
+                    val txt = extractBlocksPreview(asst.content, limit)
+                    if (txt.isNotEmpty()) txt else {
+                        val toolNames = asst.content.filterIsInstance<ToolCall>().joinToString(",") { it.name }
+                        if (toolNames.isNotEmpty()) "[tools: $toolNames]" else ""
+                    }
+                }
+                tr != null -> {
+                    val status = if (tr.isError) "ERR" else "OK"
+                    val txt = extractBlocksPreview(tr.content, limit)
+                    "${tr.toolName}($status) $txt"
+                }
+                else -> ""
+            }
+            "${message.role} $body".take(limit)
+        }
+        else -> entry::class.simpleName?.removeSuffix("Entry").orEmpty()
+    }
+
+    private fun extractBlocksPreview(blocks: List<dev.pik.ai.model.ContentBlock>, limit: Int): String {
+        val sb = StringBuilder()
+        for (block in blocks) {
+            if (block is TextContent) {
+                val room = limit - sb.length
+                if (room <= 0) break
+                sb.append(block.text, 0, minOf(block.text.length, room))
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun buildLazySlotPreview(slot: EntrySlot, limit: Int): String {
+        when (slot.type) {
+            "custom" -> return (slot.customType ?: "custom").take(limit)
+            "usage" -> return "Usage"
+            "message" -> {
+                val raw = slot.rawLine ?: return (slot.messageRole ?: "message")
+                val role = slot.messageRole ?: "message"
+                if (role == "toolResult") {
+                    val toolName = extractBoundedJsonStringField(raw, "\"toolName\":\"", 64) ?: "tool"
+                    val isErr = raw.contains("\"isError\":true")
+                    val txt = extractBoundedJsonStringField(raw, "\"text\":\"", limit).orEmpty()
+                    return "$role $toolName(${if (isErr) "ERR" else "OK"}) $txt".take(limit)
+                }
+                val text = extractBoundedJsonStringField(raw, "\"text\":\"", limit)
+                    ?: extractBoundedJsonStringField(raw, "\"content\":\"", limit)
+                if (!text.isNullOrEmpty()) return "$role $text".take(limit)
+                if (role == "assistant") {
+                    val toolName = extractBoundedJsonStringField(raw, "\"name\":\"", 64)
+                    if (!toolName.isNullOrEmpty()) return "$role [tools: $toolName]".take(limit)
+                }
+                return role
+            }
+            else -> {
+                val decoded = decodeSlotOrNullLocked(slot)
+                return if (decoded != null) buildDecodedEntryPreview(decoded, limit) else slot.type
+            }
+        }
+    }
+
+    private fun extractBoundedJsonStringField(raw: String, marker: String, limit: Int): String? {
+        val start = raw.indexOf(marker)
+        if (start < 0) return null
+        var i = start + marker.length
+        val len = raw.length
+        val sb = StringBuilder(minOf(limit, 160))
+        while (i < len && sb.length < limit) {
+            val c = raw[i++]
+            if (c == '"') break
+            if (c == '\\' && i < len) {
+                when (val esc = raw[i++]) {
+                    'n' -> sb.append(' ')
+                    'r' -> Unit
+                    't' -> sb.append(' ')
+                    '"' -> sb.append('"')
+                    '\\' -> sb.append('\\')
+                    '/' -> sb.append('/')
+                    'u' -> {
+                        if (i + 4 <= len) {
+                            val code = raw.substring(i, i + 4).toIntOrNull(16)
+                            if (code != null) sb.append(code.toChar())
+                            i += 4
+                        }
+                    }
+                    else -> sb.append(esc)
+                }
+            } else {
+                sb.append(c)
+            }
+        }
+        return sb.toString()
     }
 
     /** Reconstruct model-visible [SessionContext] from root to [targetLeafId], decoding only active entries. */
@@ -1118,6 +1526,8 @@ public class SessionManager private constructor(
             cachedSessionName = entry.name
         }
         leafId = entry.id
+        // Intentionally retain in-memory state with dirtyOnDisk = true on transient append failure
+        // so a subsequent flush() or append recovers the complete log atomically without losing entries.
         persistEntry(entry)
     }
 
@@ -1186,23 +1596,44 @@ public class SessionManager private constructor(
         closeAppendWriterLocked()
         val file = sessionFile ?: return
         val hdr = header ?: return
-        val sb = StringBuilder()
-        sb.appendLine(PikAiJson.encodeToString<FileEntry>(hdr))
-        for (index in 0..slots.size) {
-            opaqueLines[index]?.forEach { sb.appendLine(it) }
-            if (index < slots.size) {
-                val slot = slots[index]
-                val raw = slot.rawLine
-                if (raw != null && slot.decoded == null) {
-                    sb.appendLine(raw)
-                } else {
-                    decodeSlotOrNullLocked(slot)?.let { decodedEntry ->
-                        sb.appendLine(PikAiJson.encodeToString<FileEntry>(decodedEntry))
+        val streaming = fs.streamingPrivateFiles()
+        if (streaming != null) {
+            streaming.writePrivateStreaming(file) { emitLine ->
+                emitLine(PikAiJson.encodeToString<FileEntry>(hdr))
+                for (index in 0..slots.size) {
+                    opaqueLines[index]?.forEach(emitLine)
+                    if (index < slots.size) {
+                        val slot = slots[index]
+                        val raw = slot.rawLine
+                        if (raw != null && slot.decoded == null) {
+                            emitLine(raw)
+                        } else {
+                            decodeSlotOrNullLocked(slot)?.let { decodedEntry ->
+                                emitLine(PikAiJson.encodeToString<FileEntry>(decodedEntry))
+                            }
+                        }
                     }
                 }
             }
+        } else {
+            val sb = StringBuilder(slots.size * 256 + 256)
+            sb.appendLine(PikAiJson.encodeToString<FileEntry>(hdr))
+            for (index in 0..slots.size) {
+                opaqueLines[index]?.forEach { sb.appendLine(it) }
+                if (index < slots.size) {
+                    val slot = slots[index]
+                    val raw = slot.rawLine
+                    if (raw != null && slot.decoded == null) {
+                        sb.appendLine(raw)
+                    } else {
+                        decodeSlotOrNullLocked(slot)?.let { decodedEntry ->
+                            sb.appendLine(PikAiJson.encodeToString<FileEntry>(decodedEntry))
+                        }
+                    }
+                }
+            }
+            fs.writePrivateText(file, sb.toString())
         }
-        fs.writePrivateText(file, sb.toString())
         separateFirstAppend = false
         flushedToDisk = true
         dirtyOnDisk = false
@@ -1502,7 +1933,7 @@ public class SessionManager private constructor(
             var id: String? = null
             var parentId: String? = null
             var hasParentId = false
-            var hasTimestamp = false
+            var timestampStr: String? = null
             var customType: String? = null
             var messageRole: String? = null
             var hasValidContent = false
@@ -1510,6 +1941,7 @@ public class SessionManager private constructor(
             var contentBlocksStrictlyValid = false
             var msgTimestampValid = true
             var msgIsErrorValid = true
+            var msgHasUsage = false
             var hasPayload = false
             var hasMsgApi = false
             var hasMsgProvider = false
@@ -1648,6 +2080,9 @@ public class SessionManager private constructor(
                             } else if (!mkEsc && mkLen == 8 && spanEqExact(mkStart, "provider")) {
                                 if (!readStringSpan()) return null
                                 hasMsgProvider = true
+                            } else if (!mkEsc && mkLen == 5 && spanEqExact(mkStart, "usage")) {
+                                msgHasUsage = true
+                                if (!skipValue(1)) return null
                             } else if (!mkEsc && mkLen == 5 && spanEqExact(mkStart, "model")) {
                                 if (!readStringSpan()) return null
                                 hasMsgModel = true
@@ -1687,7 +2122,7 @@ public class SessionManager private constructor(
                     }
                     9 -> if (spanEqExact(kStart, "timestamp")) {
                         if (!readStringSpan() || strEnd == strStart) return null
-                        hasTimestamp = true
+                        timestampStr = if (!strEscaped) rawLine.substring(strStart, strEnd) else ""
                     } else if (!skipValue(0)) return null
                     10 -> if (spanEqExact(kStart, "customType")) {
                         if (!readStringSpan() || strEscaped || strEnd == strStart) return null
@@ -1700,7 +2135,8 @@ public class SessionManager private constructor(
             if (pos != len) return null
             val type = entryType ?: return null
             val entryId = id ?: return null
-            if (!hasParentId || !hasTimestamp) return null
+            val ts = timestampStr ?: return null
+            if (!hasParentId) return null
             return when (type) {
                 "message" -> {
                     val role = messageRole ?: return null
@@ -1716,15 +2152,24 @@ public class SessionManager private constructor(
                         "toolResult" -> !contentIsString && contentBlocksStrictlyValid
                         else -> false
                     }
-                    EntrySlot(entryId, parentId, type, messageRole = role, rawLine = rawLine, statsFastPathSafe = statsSafe)
+                    EntrySlot(
+                        id = entryId,
+                        parentId = parentId,
+                        type = type,
+                        timestamp = ts,
+                        messageRole = role,
+                        rawLine = rawLine,
+                        statsFastPathSafe = statsSafe,
+                        hasUsageField = msgHasUsage,
+                    )
                 }
                 "custom" -> {
                     if (customType == null) return null
-                    EntrySlot(entryId, parentId, type, customType = customType, rawLine = rawLine)
+                    EntrySlot(id = entryId, parentId = parentId, type = type, timestamp = ts, customType = customType, rawLine = rawLine)
                 }
                 "usage" -> {
                     if (!hasUsageObj || !hasUsageKind || !hasUsageProvider || !hasUsageModel) return null
-                    EntrySlot(entryId, parentId, type, rawLine = rawLine)
+                    EntrySlot(id = entryId, parentId = parentId, type = type, timestamp = ts, rawLine = rawLine)
                 }
                 else -> null
             }
@@ -1870,9 +2315,39 @@ public class SessionManager private constructor(
             return create(cwd, dir, fs)
         }
 
-        private class CachedSessionInfo(val stamp: FileStamp, val info: SessionInfo) {
+        private class CachedSessionInfo(
+            val stamp: FileStamp,
+            val info: SessionInfo,
+            val tailFingerprint: Long = 0L,
+            val tailVerifyLen: Int = 0,
+            val endsWithNewline: Boolean = false,
+        ) {
             val characters: Int get() = info.path.length + info.id.length + info.cwd.length +
                 info.firstMessage.length + (info.name?.length ?: 0) + (info.parentSessionPath?.length ?: 0)
+        }
+
+        private class ScannedSessionInfoResult(
+            val info: SessionInfo,
+            val tailFingerprint: Long,
+            val tailVerifyLen: Int,
+            val endsWithNewline: Boolean,
+        )
+
+        private const val TAIL_FINGERPRINT_WINDOW = 64
+
+        private fun stableStampIdentityKey(identity: Any?): String? = when (identity) {
+            null -> null
+            is Pair<*, *> -> identity.first?.toString()
+            else -> identity.toString()
+        }
+
+        private fun fnv1a64(bytes: ByteArray, start: Int, len: Int): Long {
+            var h = -3750763034362895579L // 0xcbf29ce484222325
+            val end = start + len
+            for (k in start until end) {
+                h = (h xor (bytes[k].toLong() and 0xFFL)) * 1099511628211L
+            }
+            return h
         }
 
         private val sessionInfoCacheLock: PikLock = createPikLock()
@@ -1945,6 +2420,7 @@ public class SessionManager private constructor(
             val results = ArrayList<SessionInfo>(entriesList.size)
             val resultFileNames = ArrayList<String>(entriesList.size)
             val resultStamps = ArrayList<FileStamp?>(entriesList.size)
+            val resultRecords = ArrayList<CachedSessionInfo?>(entriesList.size)
             val indexPath = fs.resolve(sessionDir, SESSION_INDEX_FILENAME)
             var diskIndexLoaded = false
             var diskIndexByName: Map<String, PersistedSessionIndexEntry> = emptyMap()
@@ -1974,16 +2450,17 @@ public class SessionManager private constructor(
                         results.add(info)
                         resultFileNames.add(fileName)
                         resultStamps.add(null)
+                        resultRecords.add(null)
                     }
                     continue
                 }
                 val prevDirRecord = previous[path]
-                var hadStaleInMemory = prevDirRecord != null
+                var staleInMemory: CachedSessionInfo? = prevDirRecord
                 val cached = prevDirRecord?.takeIf { it.stamp == stamp } ?: sessionInfoCacheLock.withLock {
                     val existing = defaultFsSessionInfoCache.remove(path)
                     if (existing != null) {
                         defaultFsSessionInfoCacheChars = (defaultFsSessionInfoCacheChars - existing.characters).coerceAtLeast(0)
-                        hadStaleInMemory = true
+                        if (staleInMemory == null) staleInMemory = existing
                     }
                     existing?.takeIf { it.stamp == stamp }?.also {
                         defaultFsSessionInfoCache[path] = it
@@ -1994,6 +2471,7 @@ public class SessionManager private constructor(
                     inMemoryHits++
                     cached
                 } else {
+                    val hadStaleInMemory = staleInMemory != null
                     val indexed = if (!hadStaleInMemory) {
                         ensureDiskIndexLoaded()
                         val stampIdStr = stamp.identity?.toString()
@@ -2005,30 +2483,107 @@ public class SessionManager private constructor(
                     } else {
                         null
                     }
-                    val info = if (indexed != null) {
-                        SessionInfo(
-                            path = path,
-                            id = indexed.id,
-                            cwd = indexed.cwd,
-                            name = indexed.name,
-                            parentSessionPath = indexed.parentSessionPath,
-                            createdMs = indexed.createdMs,
-                            modifiedMs = stamp.modifiedMs,
-                            messageCount = indexed.messageCount,
-                            firstMessage = indexed.firstMessage,
+                    if (indexed != null) {
+                        CachedSessionInfo(
+                            stamp = stamp,
+                            info = SessionInfo(
+                                path = path,
+                                id = indexed.id,
+                                cwd = indexed.cwd,
+                                name = indexed.name,
+                                parentSessionPath = indexed.parentSessionPath,
+                                createdMs = indexed.createdMs,
+                                modifiedMs = stamp.modifiedMs,
+                                messageCount = indexed.messageCount,
+                                firstMessage = indexed.firstMessage,
+                            ),
+                            tailFingerprint = indexed.tailFingerprint ?: 0L,
+                            tailVerifyLen = indexed.tailVerifyLen,
+                            endsWithNewline = indexed.endsWithNewline,
                         )
                     } else {
                         diskIndexDirty = true
                         diskMisses++
-                        totalScannedBytes += stamp.size
                         val buf = sharedScanBuf ?: ByteArray(65536).also { sharedScanBuf = it }
-                        readSessionInfo(path, fs, stamp.modifiedMs, positioned, buf) ?: continue
+                        val curStableId = stableStampIdentityKey(stamp.identity)
+                        // Attempt O(delta) incremental tail scan when file grew monotonically with matching
+                        // stable identity and verified 64-byte boundary fingerprint ending in '\n'.
+                        var incrementalRes: ScannedSessionInfoResult? = null
+                        val staleMem = staleInMemory
+                        if (staleMem != null &&
+                            staleMem.endsWithNewline &&
+                            staleMem.tailVerifyLen > 0 &&
+                            stamp.size > staleMem.stamp.size &&
+                            staleMem.stamp.size > 0L &&
+                            stableStampIdentityKey(staleMem.stamp.identity) == curStableId
+                        ) {
+                            incrementalRes = readSessionInfoIncrementalFromBytes(
+                                path = path,
+                                fs = fs,
+                                source = positioned,
+                                statMod = stamp.modifiedMs,
+                                buf = buf,
+                                prevInfo = staleMem.info,
+                                prevSize = staleMem.stamp.size,
+                                prevTailFingerprint = staleMem.tailFingerprint,
+                                prevTailVerifyLen = staleMem.tailVerifyLen,
+                            )
+                        } else if (staleMem == null) {
+                            ensureDiskIndexLoaded()
+                            val staleDisk = diskIndexByName[fileName]
+                            if (staleDisk != null &&
+                                staleDisk.endsWithNewline &&
+                                staleDisk.tailFingerprint != null &&
+                                staleDisk.tailVerifyLen > 0 &&
+                                stamp.size > staleDisk.size &&
+                                staleDisk.size > 0L &&
+                                staleDisk.stableIdentity == curStableId
+                            ) {
+                                val prevInfo = SessionInfo(
+                                    path = path,
+                                    id = staleDisk.id,
+                                    cwd = staleDisk.cwd,
+                                    name = staleDisk.name,
+                                    parentSessionPath = staleDisk.parentSessionPath,
+                                    createdMs = staleDisk.createdMs,
+                                    modifiedMs = staleDisk.modifiedMs,
+                                    messageCount = staleDisk.messageCount,
+                                    firstMessage = staleDisk.firstMessage,
+                                )
+                                incrementalRes = readSessionInfoIncrementalFromBytes(
+                                    path = path,
+                                    fs = fs,
+                                    source = positioned,
+                                    statMod = stamp.modifiedMs,
+                                    buf = buf,
+                                    prevInfo = prevInfo,
+                                    prevSize = staleDisk.size,
+                                    prevTailFingerprint = staleDisk.tailFingerprint,
+                                    prevTailVerifyLen = staleDisk.tailVerifyLen,
+                                )
+                            }
+                        }
+
+                        val scanned = if (incrementalRes != null) {
+                            totalScannedBytes += (stamp.size - (staleInMemory?.stamp?.size ?: diskIndexByName[fileName]?.size ?: 0L)).coerceAtLeast(0L)
+                            incrementalRes
+                        } else {
+                            totalScannedBytes += stamp.size
+                            readSessionInfoFromBytesWithTail(path, fs, positioned, stamp.modifiedMs, buf) ?: continue
+                        }
+                        CachedSessionInfo(
+                            stamp = stamp,
+                            info = scanned.info,
+                            tailFingerprint = scanned.tailFingerprint,
+                            tailVerifyLen = scanned.tailVerifyLen,
+                            endsWithNewline = scanned.endsWithNewline,
+                        )
                     }
-                    CachedSessionInfo(stamp, info)
                 }
                 results.add(record.info)
                 resultFileNames.add(fileName)
                 resultStamps.add(stamp)
+                resultRecords.add(record)
                 val cost = record.characters
                 if (cached == null && cost <= MAX_SINGLE_CACHED_SESSION_INFO_CHARS) {
                     sessionInfoCacheLock.withLock {
@@ -2072,6 +2627,7 @@ public class SessionManager private constructor(
                     for (idx in results.indices) {
                         val st = resultStamps[idx] ?: continue
                         val info = results[idx]
+                        val rec = resultRecords[idx]
                         if (info.firstMessage.length > SESSION_INDEX_MAX_FIRST_MSG_CHARS) continue
                         toPersist.add(
                             PersistedSessionIndexEntry(
@@ -2079,6 +2635,10 @@ public class SessionManager private constructor(
                                 size = st.size,
                                 modifiedMs = st.modifiedMs,
                                 stampIdentity = st.identity?.toString(),
+                                stableIdentity = stableStampIdentityKey(st.identity),
+                                tailFingerprint = if (rec != null && rec.tailVerifyLen > 0) rec.tailFingerprint else null,
+                                tailVerifyLen = rec?.tailVerifyLen ?: 0,
+                                endsWithNewline = rec?.endsWithNewline ?: false,
                                 id = info.id,
                                 cwd = info.cwd,
                                 name = info.name,
@@ -2293,34 +2853,137 @@ public class SessionManager private constructor(
             return if (trimmedEnd <= 0) "" else out.decodeToString(0, trimmedEnd)
         }
 
-        /**
-         * Allocation-light streaming raw-byte JSONL scanner for [SessionInfo].
-         * Parses only JSON depth-1 `"type"` and depth-2 `"message"."role"` fields in raw UTF-8 bytes
-         * (immune to nested `"type"`/`"role"` keys and arbitrary key orderings), skips multi-megabyte
-         * tool-result/image payloads at memory bandwidth, and decodes only Line 1, `session_info` lines,
-         * and the single first user message line.
-         */
         private fun readSessionInfoFromBytes(
             path: String,
             fs: FileSystem,
             source: PositionedFiles,
             statMod: Long,
             buf: ByteArray,
-        ): SessionInfo? {
-            var header: SessionHeader? = null
-            var name: String? = null
-            var msgCount = 0
-            var firstMsg = ""
-            var sawHeader = false
+        ): SessionInfo? = readSessionInfoFromBytesWithTail(path, fs, source, statMod, buf)?.info
+
+        /**
+         * O(delta) incremental tail scanner for monotonically appended session files.
+         * Verifies the final [prevTailVerifyLen] bytes ending at [prevSize] match [prevTailFingerprint]
+         * and terminate with `\n`, then scans strictly `[prevSize .. EOF)` in one `readChunks` pass.
+         * Returns `null` on any mismatch or duplicate session header so callers fall back to a full scan.
+         */
+        private fun readSessionInfoIncrementalFromBytes(
+            path: String,
+            fs: FileSystem,
+            source: PositionedFiles,
+            statMod: Long,
+            buf: ByteArray,
+            prevInfo: SessionInfo,
+            prevSize: Long,
+            prevTailFingerprint: Long,
+            prevTailVerifyLen: Int,
+        ): ScannedSessionInfoResult? {
+            val verifyLen = prevTailVerifyLen.coerceIn(1, TAIL_FINGERPRINT_WINDOW)
+            val verifyStart = prevSize - verifyLen.toLong()
+            if (verifyStart < 0L) return null
+            return scanSessionInfoBytesCore(
+                path = path,
+                fs = fs,
+                source = source,
+                statMod = statMod,
+                buf = buf,
+                startOffset = verifyStart,
+                initialHeader = SessionHeader(
+                    id = prevInfo.id,
+                    timestamp = "",
+                    cwd = prevInfo.cwd,
+                    parentSession = prevInfo.parentSessionPath,
+                ),
+                initialName = prevInfo.name,
+                initialMsgCount = prevInfo.messageCount,
+                initialFirstMsg = prevInfo.firstMessage,
+                initialCreatedMs = prevInfo.createdMs,
+                verifyPrefixLen = verifyLen,
+                expectedPrefixHash = prevTailFingerprint,
+            )
+        }
+
+        private fun readSessionInfoFromBytesWithTail(
+            path: String,
+            fs: FileSystem,
+            source: PositionedFiles,
+            statMod: Long,
+            buf: ByteArray,
+        ): ScannedSessionInfoResult? = scanSessionInfoBytesCore(
+            path = path,
+            fs = fs,
+            source = source,
+            statMod = statMod,
+            buf = buf,
+            startOffset = 0L,
+            initialHeader = null,
+            initialName = null,
+            initialMsgCount = 0,
+            initialFirstMsg = "",
+            initialCreatedMs = -1L,
+            verifyPrefixLen = 0,
+            expectedPrefixHash = 0L,
+        )
+
+        /**
+         * Allocation-light streaming raw-byte JSONL scanner for [SessionInfo].
+         * Parses only JSON depth-1 `"type"` and depth-2 `"message"."role"` fields in raw UTF-8 bytes
+         * (immune to nested `"type"`/`"role"` keys and arbitrary key orderings), skips multi-megabyte
+         * tool-result/image payloads at memory bandwidth, and decodes only Line 1, `session_info` lines,
+         * and the single first user message line. Also tracks a 64-byte tail fingerprint for O(delta)
+         * incremental rescans on subsequent appends.
+         */
+        private fun scanSessionInfoBytesCore(
+            path: String,
+            fs: FileSystem,
+            source: PositionedFiles,
+            statMod: Long,
+            buf: ByteArray,
+            startOffset: Long,
+            initialHeader: SessionHeader?,
+            initialName: String?,
+            initialMsgCount: Int,
+            initialFirstMsg: String,
+            initialCreatedMs: Long,
+            verifyPrefixLen: Int,
+            expectedPrefixHash: Long,
+        ): ScannedSessionInfoResult? {
+            var header: SessionHeader? = initialHeader
+            var name: String? = initialName
+            var msgCount = initialMsgCount
+            var firstMsg = initialFirstMsg
+            var sawHeader = initialHeader != null
             var abortInvalid = false
+
+            val tailWindow = ByteArray(TAIL_FINGERPRINT_WINDOW)
+            var tailLen = 0
+            var verifyRemaining = verifyPrefixLen
+            val verifyBuf = if (verifyPrefixLen > 0) ByteArray(verifyPrefixLen) else null
+            var verifyFilled = 0
+
+            fun updateTailWindow(src: ByteArray, from: Int, count: Int) {
+                if (count <= 0) return
+                if (count >= TAIL_FINGERPRINT_WINDOW) {
+                    src.copyInto(tailWindow, 0, from + count - TAIL_FINGERPRINT_WINDOW, from + count)
+                    tailLen = TAIL_FINGERPRINT_WINDOW
+                } else if (tailLen + count <= TAIL_FINGERPRINT_WINDOW) {
+                    src.copyInto(tailWindow, tailLen, from, from + count)
+                    tailLen += count
+                } else {
+                    val keep = TAIL_FINGERPRINT_WINDOW - count
+                    tailWindow.copyInto(tailWindow, 0, tailLen - keep, tailLen)
+                    src.copyInto(tailWindow, keep, from, from + count)
+                    tailLen = TAIL_FINGERPRINT_WINDOW
+                }
+            }
 
             var headerBytes = ByteArray(512)
             var headerLen = 0
             var headerHasNonWs = false
 
-            var filePos = 0L
-            var lineStartOffset = 0L
-            var lineStartInBuf = 0
+            var filePos = startOffset
+            var lineStartOffset = startOffset + verifyPrefixLen
+            var lineStartInBuf = verifyPrefixLen
             var lineHasContent = false
             var skipToNewline = false
             var lineNeedsFullDecode = false
@@ -2425,8 +3088,27 @@ public class SessionManager private constructor(
             }
 
             val ok = runCatching {
-                source.readChunks(path, 0L, buf) { n ->
+                source.readChunks(path, startOffset, buf) { n ->
+                    updateTailWindow(buf, 0, n)
                     var i = 0
+                    if (verifyRemaining > 0) {
+                        val take = minOf(verifyRemaining, n)
+                        buf.copyInto(verifyBuf!!, verifyFilled, 0, take)
+                        verifyFilled += take
+                        verifyRemaining -= take
+                        i = take
+                        if (verifyRemaining == 0) {
+                            val lastByte = verifyBuf[verifyPrefixLen - 1]
+                            if (lastByte != 10.toByte() || fnv1a64(verifyBuf, 0, verifyPrefixLen) != expectedPrefixHash) {
+                                abortInvalid = true
+                                return@readChunks false
+                            }
+                            resetLineState(filePos + i, i)
+                        } else {
+                            filePos += n.toLong()
+                            return@readChunks true
+                        }
+                    }
                     lineStartInBuf = if (lineStartOffset < filePos) {
                         -1
                     } else {
@@ -2706,7 +3388,9 @@ public class SessionManager private constructor(
                     true
                 }
                 if (!abortInvalid) {
-                    if (!sawHeader && headerLen > 0) {
+                    if (verifyRemaining > 0) {
+                        abortInvalid = true
+                    } else if (!sawHeader && headerLen > 0) {
                         finalizeHeaderLine()
                     } else if (sawHeader && lineHasContent) {
                         finalizeBodyLine(filePos, -1)
@@ -2719,16 +3403,22 @@ public class SessionManager private constructor(
                 null
             } else {
                 val mod = if (statMod >= 0L) statMod else fs.lastModifiedMs(path)
-                SessionInfo(
+                val info = SessionInfo(
                     path = path,
                     id = hdr.id,
                     cwd = hdr.cwd,
                     name = name,
                     parentSessionPath = hdr.parentSession,
-                    createdMs = mod,
+                    createdMs = if (initialCreatedMs >= 0L) initialCreatedMs else mod,
                     modifiedMs = mod,
                     messageCount = msgCount,
                     firstMessage = firstMsg,
+                )
+                ScannedSessionInfoResult(
+                    info = info,
+                    tailFingerprint = if (tailLen > 0) fnv1a64(tailWindow, 0, tailLen) else 0L,
+                    tailVerifyLen = tailLen,
+                    endsWithNewline = tailLen > 0 && tailWindow[tailLen - 1] == 10.toByte(),
                 )
             }
         }
@@ -2971,6 +3661,7 @@ public class SessionManager private constructor(
             var hasThinkingLevelChange = false
             var model: SessionModelRef? = null
             var lastCompactionIdx = -1
+            var lastContextEditIdx = -1
             val contextEdits = LinkedHashMap<String, ContextEditEntry>()
 
             branch.forEachIndexed { idx, entry ->
@@ -2986,12 +3677,16 @@ public class SessionManager private constructor(
                         }
                     }
                     is CompactionEntry -> lastCompactionIdx = idx
-                    is ContextEditEntry -> contextEdits[entry.targetId] = entry
+                    is ContextEditEntry -> {
+                        contextEdits[entry.targetId] = entry
+                        lastContextEditIdx = idx
+                    }
                     else -> Unit
                 }
             }
 
             val messages = mutableListOf<AgentMessage>()
+            var minValidUsageMsgIdx = 0
 
             fun appendEntryMessages(entry: SessionEntry) {
                 val edit = contextEdits[entry.id]
@@ -3052,13 +3747,21 @@ public class SessionManager private constructor(
                         appendEntryMessages(entry)
                     }
                 }
+                // Any assistant message emitted above predates the compaction boundary.
+                minValidUsageMsgIdx = messages.size
                 // Entries after compaction
                 for (i in (lastCompactionIdx + 1) until branch.size) {
                     appendEntryMessages(branch[i])
+                    if (i == lastContextEditIdx) {
+                        minValidUsageMsgIdx = messages.size
+                    }
                 }
             } else {
-                for (entry in branch) {
-                    appendEntryMessages(entry)
+                for (i in branch.indices) {
+                    appendEntryMessages(branch[i])
+                    if (i == lastContextEditIdx) {
+                        minValidUsageMsgIdx = messages.size
+                    }
                 }
             }
 
@@ -3067,6 +3770,7 @@ public class SessionManager private constructor(
                 thinkingLevel = thinkingLevel,
                 model = model,
                 hasThinkingLevelChange = hasThinkingLevelChange,
+                minValidUsageMessageIndex = minValidUsageMsgIdx,
             )
         }
 
@@ -3094,6 +3798,10 @@ private data class PersistedSessionIndexEntry(
     val size: Long,
     val modifiedMs: Long,
     val stampIdentity: String? = null,
+    val stableIdentity: String? = null,
+    val tailFingerprint: Long? = null,
+    val tailVerifyLen: Int = 0,
+    val endsWithNewline: Boolean = false,
     val id: String,
     val cwd: String,
     val name: String? = null,

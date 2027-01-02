@@ -176,6 +176,20 @@ public data class SessionTreeNode(
     val labelTimestamp: String? = null,
 )
 
+/**
+ * Lightweight tree node built directly from lazy JSONL slots without decoding full message payloads.
+ * Used by interactive `/tree` navigation to open multi-megabyte sessions in sub-millisecond time.
+ */
+public data class SessionTreeSummaryNode(
+    val id: String,
+    val parentId: String?,
+    val timestamp: String,
+    val preview: String,
+    val children: List<SessionTreeSummaryNode>,
+    val label: String? = null,
+    val labelTimestamp: String? = null,
+)
+
 @Serializable
 public data class SessionModelRef(
     val provider: String,

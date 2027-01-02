@@ -440,56 +440,72 @@ public fun serializeConversationForSummary(
     maxChars: Int = MAX_SUMMARY_INPUT_CHARS,
 ): String {
     val llmMessages = convertCodingMessagesToLlm(messages)
-    val sb = StringBuilder()
-    var budgetExhausted = false
-    fun appendClipped(prefix: String, text: String, suffix: String = "\n"): Boolean {
-        val remaining = maxChars - sb.length - prefix.length - suffix.length
-        if (remaining <= 0) {
-            budgetExhausted = true
-            return false
+    val safeMax = maxChars.coerceAtLeast(0)
+    val notice = "...[earlier transcript truncated to fit summarization budget]\n\n"
+
+    // Format individual turns from newest to oldest so truncation always retains the
+    // most recent context closest to the compaction cut point instead of discarding it.
+    fun formatTurn(m: dev.pik.ai.model.Message): String? = when (m) {
+        is UserMessage -> {
+            val txt = contentText(m.content)
+            if (txt.isBlank()) null else "[User]: $txt\n\n"
         }
-        sb.append(prefix)
-        if (text.length > remaining) {
-            sb.append(text, 0, remaining).append("...[truncated]")
-            sb.append(suffix)
-            budgetExhausted = true
-            return false
+        is AssistantMessage -> {
+            val sb = StringBuilder()
+            val txt = m.textContent()
+            if (txt.isNotBlank()) sb.append("[Assistant]: ").append(txt).append('\n')
+            for (tc in m.toolCalls()) {
+                val argsStr = PikAiJson.encodeToString(tc.arguments)
+                val clippedArgs = if (argsStr.length > 2000) argsStr.substring(0, 2000) + "...[truncated]" else argsStr
+                sb.append("[Assistant tool call]: ").append(tc.name).append('(').append(clippedArgs).append(")\n")
+            }
+            if (sb.isEmpty()) null else {
+                sb.append('\n')
+                sb.toString()
+            }
         }
-        sb.append(text)
-        sb.append(suffix)
-        return true
+        is ToolResultMessage -> {
+            val txt = contentText(m.content)
+            val clipped = if (txt.length > 2000) txt.substring(0, 2000) + "...[truncated]" else txt
+            "[Tool result (${m.toolName}${if (m.isError) ", error" else ""})]: $clipped\n\n"
+        }
+        is SystemMessage -> null
     }
 
-    for (m in llmMessages) {
-        if (budgetExhausted || sb.length >= maxChars) {
-            sb.appendLine("\n...[earlier transcript truncated to fit summarization budget]")
+    val keptReversed = ArrayList<String>()
+    var used = 0
+    var truncated = false
+    for (i in llmMessages.lastIndex downTo 0) {
+        val formatted = formatTurn(llmMessages[i]) ?: continue
+        if (used + formatted.length <= safeMax) {
+            keptReversed.add(formatted)
+            used += formatted.length
+        } else {
+            val truncatedBudget = (safeMax - notice.length).coerceAtLeast(0)
+            // Trim oldest already-kept turns if needed so prepending `notice` stays strictly within safeMax
+            while (keptReversed.isNotEmpty() && used > truncatedBudget) {
+                val dropped = keptReversed.removeAt(keptReversed.lastIndex)
+                used -= dropped.length
+            }
+            val remaining = (truncatedBudget - used).coerceAtLeast(0)
+            if (keptReversed.isEmpty() && remaining > 0) {
+                val clipped = formatted.substring(0, minOf(formatted.length, remaining)) + "...[truncated]\n"
+                keptReversed.add(clipped)
+                used += clipped.length
+            }
+            truncated = true
             break
         }
-        when (m) {
-            is UserMessage -> {
-                val txt = contentText(m.content)
-                if (txt.isNotBlank()) appendClipped("[User]: ", txt, "\n\n")
-            }
-            is AssistantMessage -> {
-                val txt = m.textContent()
-                if (txt.isNotBlank() && !appendClipped("[Assistant]: ", txt, "\n")) continue
-                for (tc in m.toolCalls()) {
-                    if (budgetExhausted || sb.length >= maxChars) break
-                    val argsStr = PikAiJson.encodeToString(tc.arguments)
-                    val clippedArgs = if (argsStr.length > 2000) argsStr.substring(0, 2000) + "...[truncated]" else argsStr
-                    if (!appendClipped("[Assistant tool call]: ${tc.name}(", clippedArgs, ")\n")) break
-                }
-                if (!budgetExhausted && sb.length < maxChars) sb.appendLine()
-            }
-            is ToolResultMessage -> {
-                val txt = contentText(m.content)
-                val clipped = if (txt.length > 2000) txt.substring(0, 2000) + "...[truncated]" else txt
-                appendClipped("[Tool result (${m.toolName}${if (m.isError) ", error" else ""})]: ", clipped, "\n\n")
-            }
-            is SystemMessage -> Unit
-        }
     }
-    return sb.toString().trim()
+
+    val out = StringBuilder(used + if (truncated) notice.length else 0)
+    if (truncated) {
+        out.append(notice)
+    }
+    for (i in keptReversed.lastIndex downTo 0) {
+        out.append(keptReversed[i])
+    }
+    return out.toString().trim()
 }
 
 /**

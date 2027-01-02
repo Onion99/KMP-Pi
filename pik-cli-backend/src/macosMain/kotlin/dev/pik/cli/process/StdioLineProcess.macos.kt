@@ -497,6 +497,7 @@ private class MacStdioLineProcess private constructor(
     @Volatile private var overflowError: CliLineOverflowException? = null
     @Volatile private var closed = false
     @Volatile private var alive = true
+    private var reapStarted = false
     private var outJob: Job? = null
     private var errJob: Job? = null
 
@@ -558,8 +559,18 @@ private class MacStdioLineProcess private constructor(
                     reader.finishStdout()
                 }
             } finally {
-                val p = fdLock.withLock { val cur = pid; if (cur > 0) pid = -1; cur }
+                val p = fdLock.withLock {
+                    if (!reapStarted && pid > 0) {
+                        reapStarted = true
+                        pid
+                    } else {
+                        -1
+                    }
+                }
                 val code = if (p > 0) waitMacPidBlocking(p) else -1
+                if (p > 0) {
+                    fdLock.withLock { if (pid == p) pid = -1 }
+                }
                 alive = false
                 exitCode.complete(code)
                 linesChannel.close()

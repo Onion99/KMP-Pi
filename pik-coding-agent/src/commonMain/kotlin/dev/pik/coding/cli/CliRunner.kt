@@ -420,6 +420,7 @@ public suspend fun runCli(args: List<String>, host: CliHost): Int {
         val html = exportSessionToHtml(sessionManager)
         val outPath = fs.resolve(cwd, parsed.exportHtmlPath)
         fs.writePrivateText(outPath, html)
+        sessionManager.flush()
         host.writeStdoutLine(PikI18n.strings.cliExportedSession(sessionManager.getSessionId(), outPath))
         return 0
     }

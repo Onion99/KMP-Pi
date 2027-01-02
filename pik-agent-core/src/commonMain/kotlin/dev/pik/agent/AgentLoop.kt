@@ -967,9 +967,17 @@ private suspend fun executeToolCallsParallel(
     }
 
     var cancelled = false
+    var localCancel: CancellationException? = null
     val entries = mutableListOf<ParallelToolEntry>()
     for (tc in toolCalls) {
         safeEmit(AgentEvent.ToolExecutionStart(tc.id, tc.name, tc.arguments))
+        if (cancelled || !currentCoroutineContext().isActive) {
+            cancelled = true
+            val outcome = AgentToolCallOutcome(tc, createErrorToolResult("Operation aborted"), isError = true)
+            emitToolExecutionEnd(outcome, ::safeEmit)
+            entries += ParallelToolEntry.Done(outcome)
+            continue
+        }
         val prep = prepareToolCall(currentContext, assistantMessage, tc, config.beforeToolCall, toolsByName, config.missingToolError)
         when (prep) {
             is ToolCallPreparation.Immediate -> {
@@ -987,6 +995,7 @@ private suspend fun executeToolCallsParallel(
     val outcomesByIndex = arrayOfNulls<AgentToolCallOutcome>(entries.size)
     val endedByIndex = BooleanArray(entries.size)
     val cancelledByIndex = BooleanArray(entries.size)
+    val localCancelLock = dev.pik.ai.util.createPikLock()
     for (idx in entries.indices) {
         val entry = entries[idx]
         if (entry is ParallelToolEntry.Done) {
@@ -1032,13 +1041,32 @@ private suspend fun executeToolCallsParallel(
                                 durationMs = executed.durationMs,
                             )
                         } else {
-                            finalizeExecutedToolCall(
-                                currentContext,
-                                assistantMessage,
-                                entry.prep,
-                                executed,
-                                config.afterToolCall,
-                            )
+                            try {
+                                finalizeExecutedToolCall(
+                                    currentContext,
+                                    assistantMessage,
+                                    entry.prep,
+                                    executed,
+                                    config.afterToolCall,
+                                )
+                            } catch (ce: CancellationException) {
+                                cancelledByIndex[idx] = true
+                                if (currentCoroutineContext().isActive) {
+                                    localCancelLock.withLock {
+                                        if (localCancel == null) localCancel = ce
+                                    }
+                                }
+                                val abortedOutcome = AgentToolCallOutcome(
+                                    toolCall = entry.prep.toolCall,
+                                    result = AgentToolResult(content = listOf(TextContent("Tool execution aborted")), isError = true),
+                                    isError = true,
+                                    durationMs = executed.durationMs,
+                                )
+                                outcomesByIndex[idx] = abortedOutcome
+                                endedByIndex[idx] = true
+                                emitToolExecutionEnd(abortedOutcome, ::safeEmit)
+                                throw ce
+                            }
                         }
                         outcomesByIndex[idx] = finalized
                         endedByIndex[idx] = true
@@ -1089,6 +1117,7 @@ private suspend fun executeToolCallsParallel(
         messages = messages,
         terminate = shouldTerminateToolBatch(outcomes),
         cancelled = cancelled || !currentCoroutineContext().isActive,
+        localCancelException = localCancel,
     )
 }
 
@@ -1174,6 +1203,13 @@ private suspend fun prepareToolCallWithResolvedTool(
             }
         }
         ToolCallPreparation.Prepared(toolCall, tool, validatedArgs)
+    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+        // Local tool/hook timeout while parent run is still active is a normal tool error, not run abort.
+        if (!currentCoroutineContext().isActive) {
+            ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true, cancelled = true)
+        } else {
+            ToolCallPreparation.Immediate(createErrorToolResult(e.message ?: "Tool preparation timed out"), isError = true)
+        }
     } catch (_: CancellationException) {
         ToolCallPreparation.Immediate(createErrorToolResult("Operation aborted"), isError = true, cancelled = true)
     } catch (e: Throwable) {
@@ -1193,6 +1229,23 @@ private suspend fun executePreparedToolCall(
         }
         acceptingUpdates = false
         ExecutedToolCallOutcome(res, isError = res.isError, durationMs = mark.elapsedNow().inWholeMilliseconds)
+    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+        acceptingUpdates = false
+        if (!currentCoroutineContext().isActive) {
+            ExecutedToolCallOutcome(
+                result = createErrorToolResult("Operation aborted"),
+                isError = true,
+                durationMs = mark.elapsedNow().inWholeMilliseconds,
+                cancelled = true,
+            )
+        } else {
+            ExecutedToolCallOutcome(
+                result = createErrorToolResult(e.message ?: "Tool execution timed out"),
+                isError = true,
+                durationMs = mark.elapsedNow().inWholeMilliseconds,
+                cancelled = false,
+            )
+        }
     } catch (_: CancellationException) {
         acceptingUpdates = false
         ExecutedToolCallOutcome(

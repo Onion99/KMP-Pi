@@ -32,31 +32,23 @@ public actual class IdentityCache<K : Any, V : Any> actual constructor(
         override fun equals(other: Any?): Boolean = other is IdentityKey<*> && other.key === key
     }
 
-    private val writeLock: PikLock = createPikLock()
+    private val lock: PikLock = createPikLock()
+    private val map: LinkedHashMap<IdentityKey<K>, V> = LinkedHashMap(minOf(maxEntries.coerceAtLeast(16), 256))
 
-    @Volatile
-    private var map: LinkedHashMap<IdentityKey<K>, V> = LinkedHashMap()
+    public actual fun get(key: K): V? = lock.withLock {
+        map[IdentityKey(key)]
+    }
 
-    public actual fun get(key: K): V? = map[IdentityKey(key)]
-
-    public actual fun put(key: K, value: V) = writeLock.withLock {
-        val cur = map
+    public actual fun put(key: K, value: V) = lock.withLock {
         val idKey = IdentityKey(key)
-        if (cur[idKey] === value) return@withLock
-        val next = LinkedHashMap<IdentityKey<K>, V>(minOf(cur.size + 4, maxEntries + 4))
-        if (cur.size >= maxEntries) {
-            var skip = (maxEntries / 8).coerceAtLeast(1)
-            for ((k, v) in cur) {
-                if (skip > 0) {
-                    skip--
-                    continue
-                }
-                next[k] = v
+        if (map[idKey] === value) return@withLock
+        if (map.size >= maxEntries && idKey !in map) {
+            val iter = map.entries.iterator()
+            if (iter.hasNext()) {
+                iter.next()
+                iter.remove()
             }
-        } else {
-            next.putAll(cur)
         }
-        next[idKey] = value
-        map = next
+        map[idKey] = value
     }
 }

@@ -349,11 +349,14 @@ public class McpManager(
 
         return try {
             client.connect(transport)
-            val tools = runCatching { client.listTools() }.getOrDefault(emptyList())
-            val prompts = if (client.serverCapabilities.prompts != null) {
-                runCatching { client.listPrompts() }.getOrDefault(emptyList())
-            } else {
-                emptyList()
+            val (tools, prompts) = coroutineScope {
+                val toolsDeferred = async { runCatching { client.listTools() }.getOrDefault(emptyList()) }
+                val promptsDeferred = if (client.serverCapabilities.prompts != null) {
+                    async { runCatching { client.listPrompts() }.getOrDefault(emptyList()) }
+                } else {
+                    null
+                }
+                toolsDeferred.await() to (promptsDeferred?.await() ?: emptyList())
             }
             val committed = stateLock.withLock {
                 conn.connectingClient = null

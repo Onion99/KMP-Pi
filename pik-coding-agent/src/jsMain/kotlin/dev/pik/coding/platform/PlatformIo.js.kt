@@ -452,6 +452,28 @@ private class NodeProcessExecutor : ProcessExecutor {
         maxSpillBytes = maxSpillBytes,
     )
 
+    override suspend fun executeDirect(
+        binary: String,
+        args: List<String>,
+        cwd: String,
+        timeoutMs: Long?,
+    ): ProcessResult {
+        require(binary.isNotBlank() && '\u0000' !in binary && '\n' !in binary && '\r' !in binary) {
+            "Invalid executable name for executeDirect"
+        }
+        for (a in args) require('\u0000' !in a) { "NUL byte not permitted in executeDirect arguments" }
+        return runNodeProcessDirect(
+            executable = binary,
+            execArgs = args.toTypedArray(),
+            cwd = cwd,
+            timeoutMs = timeoutMs,
+            maxTailBytes = null,
+            createSpillFile = null,
+            onOutputChunk = {},
+            maxSpillBytes = DEFAULT_MAX_SPILL_BYTES,
+        )
+    }
+
     private suspend fun runNodeProcess(
         command: String,
         cwd: String,
@@ -461,10 +483,7 @@ private class NodeProcessExecutor : ProcessExecutor {
         shellKind: ShellKind = ShellKind.AUTO,
         onOutputChunk: suspend (String) -> Unit,
         maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
-    ): ProcessResult = coroutineScope {
-        val cp = requireNode("child_process")
-            ?: return@coroutineScope ProcessResult(output = "child_process unavailable", exitCode = 1)
-        val fs = requireNode("fs")
+    ): ProcessResult {
         val isWin = isWindowsPlatform()
         val usePowerShell = shellKind == ShellKind.POWERSHELL || (isWin && shellKind == ShellKind.AUTO)
         val shell = when {
@@ -477,13 +496,39 @@ private class NodeProcessExecutor : ProcessExecutor {
         } else {
             arrayOf("-c", command)
         }
+        return runNodeProcessDirect(
+            executable = shell,
+            execArgs = args,
+            cwd = cwd,
+            timeoutMs = timeoutMs,
+            maxTailBytes = maxTailBytes,
+            createSpillFile = createSpillFile,
+            onOutputChunk = onOutputChunk,
+            maxSpillBytes = maxSpillBytes,
+        )
+    }
+
+    private suspend fun runNodeProcessDirect(
+        executable: String,
+        execArgs: Array<String>,
+        cwd: String,
+        timeoutMs: Long?,
+        maxTailBytes: Int?,
+        createSpillFile: (() -> String)?,
+        onOutputChunk: suspend (String) -> Unit,
+        maxSpillBytes: Long = DEFAULT_MAX_SPILL_BYTES,
+    ): ProcessResult = coroutineScope {
+        val cp = requireNode("child_process")
+            ?: return@coroutineScope ProcessResult(output = "child_process unavailable", exitCode = 1)
+        val fs = requireNode("fs")
+        val isWin = isWindowsPlatform()
         val opts: dynamic = js("{}")
         opts.cwd = cwd
         opts.stdio = arrayOf("ignore", "pipe", "pipe")
         opts.windowsHide = true
         if (!isWin) opts.detached = true
 
-        val child = cp.spawn(shell, args, opts)
+        val child = cp.spawn(executable, execArgs, opts)
         val sdMod: dynamic = requireNode("string_decoder")
         val stdoutDecoder: dynamic = if (sdMod != null) js("new sdMod.StringDecoder('utf8')") else null
         val stderrDecoder: dynamic = if (sdMod != null) js("new sdMod.StringDecoder('utf8')") else null
@@ -787,7 +832,9 @@ private fun nodeSpawnReadBytes(cmd: String, args: Array<String>): ByteArray? {
         val stdout: dynamic = res.stdout ?: return@runCatching null
         val len = (stdout.length as? Number)?.toInt() ?: return@runCatching null
         if (len <= 0) return@runCatching null
-        ByteArray(len) { idx -> (stdout[idx] as Int).toByte() }
+        val out = ByteArray(len)
+        js("out.set(new Int8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength))")
+        out
     }.getOrNull()
 }
 
@@ -839,7 +886,13 @@ public actual suspend fun readClipboard(): ClipboardPayload? {
                     runCatching {
                         val buf: dynamic = fsMod.readFileSync(tmpPath)
                         val len = (buf.length as Number).toInt()
-                        if (len > 0) ByteArray(len) { i -> (buf[i] as Int).toByte() } else null
+                        if (len > 0) {
+                            val out = ByteArray(len)
+                            js("out.set(new Int8Array(buf.buffer, buf.byteOffset, buf.byteLength))")
+                            out
+                        } else {
+                            null
+                        }
                     }.getOrNull()
                 } else {
                     null
@@ -920,9 +973,12 @@ public actual suspend fun openExternalEditor(initialText: String, extension: Str
     val editor = (env.VISUAL as? String)?.takeIf { it.isNotBlank() }
         ?: (env.EDITOR as? String)?.takeIf { it.isNotBlank() }
         ?: if (isWindowsPlatform()) "notepad.exe" else "vi"
-    val tmp = pathMod.join(osMod.tmpdir().toString(), "pik-edit-${shortHexId(6)}$extension").toString()
+    val safeExt = extension.replace(Regex("[^A-Za-z0-9._-]"), "").let { clean ->
+        if (clean.isEmpty() || ".." in clean) ".txt" else if (clean.startsWith('.')) clean else ".$clean"
+    }
+    val tmp = pathMod.join(osMod.tmpdir().toString(), "pik-edit-${shortHexId(6)}$safeExt").toString()
     return try {
-        fs.writeFileSync(tmp, initialText, "utf8")
+        fs.writeFileSync(tmp, initialText, js("{ encoding: 'utf8', mode: 0o600, flag: 'wx' }"))
         val cmdParts = prepareExternalEditorCommand(editor, tmp)
         val res = cp.spawnSync(cmdParts.first(), cmdParts.drop(1).toTypedArray(), js("{ stdio: 'inherit' }"))
         if (res.error != null) {

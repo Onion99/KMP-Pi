@@ -8,6 +8,7 @@ import dev.pik.coding.loop.BranchSelector
 import dev.pik.coding.loop.FlatAstRow
 import dev.pik.coding.loop.LoopAiDraftPhase
 import dev.pik.coding.loop.LoopAiDraftProgress
+import dev.pik.coding.loop.LoopLegacyMigration
 import dev.pik.coding.loop.LoopNode
 import dev.pik.coding.loop.LoopPlan
 import dev.pik.coding.loop.LoopRoleStore
@@ -80,6 +81,7 @@ public class LoopStudioModal(
     private val onOpenNarrowAiDraftInput: ((initialPrompt: String, onSubmit: (String) -> Unit) -> Unit)? = null,
     private val onSavePlan: (draft: LoopStudioDraft, onSaved: (String) -> Unit) -> Unit = { _, _ -> },
     private val onQuickSaveInPlace: ((draft: LoopStudioDraft, onSaved: (String) -> Unit) -> Boolean)? = null,
+    private val onRenamePlan: ((currentName: String, onRenamed: (String) -> Unit) -> Unit)? = null,
     private val onQuickEditRolePrompt: ((entry: RoleEntry, onDone: (String) -> Unit) -> Unit)? = null,
     private val onQuickEditStepPrompt: ((step: LoopNode.Step, onDone: (String) -> Unit) -> Unit)? = null,
     private val onPreviewStepDryRun: ((step: LoopNode.Step, role: RoleSpec, plan: LoopPlan) -> Unit)? = null,
@@ -268,18 +270,7 @@ public class LoopStudioModal(
         syncSelectedRoleToFocusedStep()
     }
 
-    private fun displayPlanName(): String {
-        val spec = draft.templateSpec
-        return if (spec != null && spec in BUILTIN_PRESET_SPECS) {
-            S.loopPresetName(spec, draft.planName)
-        } else {
-            draft.planName
-        }
-    }
-
-    private companion object {
-        private val BUILTIN_PRESET_SPECS: Set<String> = setOf("ring")
-    }
+    private fun displayPlanName(): String = draft.effectiveDisplayName()
 
     public fun currentDraft(): LoopStudioDraft = draft
     public fun currentFocus(): StudioFocus = focus
@@ -307,11 +298,15 @@ public class LoopStudioModal(
     public fun markPlanSaved(
         savedPath: String,
         planId: String = draft.planId,
+        planName: String = draft.planName,
+        description: String = draft.description,
         fromProjectConfig: Boolean = draft.fromProjectConfig,
         templateSpec: String? = draft.templateSpec,
     ) {
         draft = draft.copy(
             planId = planId,
+            planName = planName,
+            description = description,
             sourcePath = savedPath,
             fromProjectConfig = fromProjectConfig,
             templateSpec = templateSpec?.trim()?.takeIf { it.isNotEmpty() },
@@ -586,11 +581,50 @@ public class LoopStudioModal(
             "ctrl+s" -> {
                 if (aiDrafting) return
                 val handledInPlace = onQuickSaveInPlace?.invoke(draft) { savedPath ->
-                    markPlanSaved(savedPath = savedPath)
+                    val prepared = draft.prepareForSave(draft.planId)
+                    markPlanSaved(
+                        savedPath = savedPath,
+                        planId = prepared.planId,
+                        planName = prepared.planName,
+                        description = prepared.description,
+                    )
                 } == true
                 if (!handledInPlace) {
                     onSavePlan(draft) { savedPath ->
-                        markPlanSaved(savedPath = savedPath)
+                        val prepared = draft.prepareForSave(draft.planId)
+                        markPlanSaved(
+                            savedPath = savedPath,
+                            planId = prepared.planId,
+                            planName = prepared.planName,
+                            description = prepared.description,
+                        )
+                    }
+                }
+                return
+            }
+            "alt+s" -> {
+                if (aiDrafting) return
+                onSavePlan(draft) { savedPath ->
+                    val prepared = draft.prepareForSave(draft.planId)
+                    markPlanSaved(
+                        savedPath = savedPath,
+                        planId = prepared.planId,
+                        planName = prepared.planName,
+                        description = prepared.description,
+                    )
+                }
+                return
+            }
+            "alt+n" -> {
+                if (aiDrafting) return
+                val renameCb = onRenamePlan ?: return
+                renameCb.invoke(displayPlanName()) { rawName ->
+                    val next = draft.withPlanName(rawName)
+                    if (next !== draft) {
+                        mutateDraft(
+                            transform = { d -> d.withPlanName(rawName) to selectedAstPath },
+                            banner = S.studioRenamedPlanBanner(next.effectiveDisplayName()),
+                        )
                     }
                 }
                 return
@@ -1048,7 +1082,12 @@ public class LoopStudioModal(
             ?: return
         val role = draft.roles[step.roleId]?.spec ?: return
         val finalGoal = goalBuf.value.trim().ifEmpty { draft.goal.trim() }
-        val plan = draft.copy(goal = finalGoal.ifEmpty { "Advance current workspace task" })
+        val normalized = if (LoopLegacyMigration.isStaleBuiltInRingPlanName(draft.planId, draft.planName, draft.usedRoleIds())) {
+            draft.prepareForSave(draft.planId)
+        } else {
+            draft
+        }
+        val plan = normalized.copy(goal = finalGoal.ifEmpty { "Advance current workspace task" })
             .toLoopPlan(pruneUnusedRoles = true)
         cb.invoke(step, role, plan)
     }
@@ -1079,13 +1118,17 @@ public class LoopStudioModal(
             astScrollOffset = 0
             recomputeDerived()
             syncSelectedRoleToFocusedStep()
-            statusBanner = S.studioLoadedTemplateBanner(loaded.planName)
+            statusBanner = S.studioLoadedTemplateBanner(displayPlanName())
             statusBannerIsError = false
         }
     }
 
     private fun performUndo() {
-        val prev = history.undo(draft) ?: return
+        val prev = history.undo(draft) ?: run {
+            statusBanner = S.studioNothingToUndoBanner
+            statusBannerIsError = false
+            return
+        }
         draft = prev
         goalBuf.setValue(prev.goal)
         recomputeDerived()
@@ -1095,7 +1138,11 @@ public class LoopStudioModal(
     }
 
     private fun performRedo() {
-        val next = history.redo(draft) ?: return
+        val next = history.redo(draft) ?: run {
+            statusBanner = S.studioNothingToRedoBanner
+            statusBannerIsError = false
+            return
+        }
         draft = next
         goalBuf.setValue(next.goal)
         recomputeDerived()
@@ -1117,7 +1164,12 @@ public class LoopStudioModal(
             return
         }
         val finalGoal = goalBuf.value.trim().ifEmpty { draft.goal.trim() }
-        val plan = draft.copy(goal = finalGoal.ifEmpty { "Advance current workspace task" })
+        val normalized = if (LoopLegacyMigration.isStaleBuiltInRingPlanName(draft.planId, draft.planName, draft.usedRoleIds())) {
+            draft.prepareForSave(draft.planId)
+        } else {
+            draft
+        }
+        val plan = normalized.copy(goal = finalGoal.ifEmpty { "Advance current workspace task" })
             .toLoopPlan(pruneUnusedRoles = true)
         onLaunch(plan)
     }

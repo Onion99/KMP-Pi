@@ -450,7 +450,7 @@ ROLE ARCHITECTURE RULES:
      - `thinkingLevel`: `"xhigh"` or `"high"` for architects/critics/directors, `"medium"` or `"high"` for coders/artists/integrators
      - `readOnly`, `toolNames`, `cliPermission`:
        - Read-only roles (explorers, architects, reviewers, critics, auditors): `"readOnly": true`, `"toolNames": ["read", "grep", "find", "ls"]`, `"cliPermission": "plan"`
-       - Writer roles (coders, integrators, artists, audio): `"readOnly": false`, `"cliPermission": "accept-edits"`
+       - Writer roles (coders, integrators, artists, audio): `"readOnly": false`, `"cliPermission": "yolo"`
      - `modelSpec`: ONLY use an exact `"provider/id"` from `<available_models>` if specializing a role, otherwise OMIT `modelSpec` so it inherits the active model. NEVER invent model IDs.
 2. **Explicit Role-Named Pipeline Requests** (e.g., "让 planner 拆任务，coder 写完跑 piktest，reviewer 不过打回 coder，同时开只读 auditor 巡检"):
    - Reuse the exact matching Role IDs from `<available_roles>` and wire exact verifiers, mailboxes, branches, and parallel lanes.
@@ -483,7 +483,7 @@ HARD VALIDATION INVARIANTS (MUST SATISFY):
    - If ALL branches are read-only, give every branch `"workspace": { "type": "read_only" }`.
 3. `Branch` MUST have at least one entry in `cases` or a non-null `otherwise`. Every `Sequence` MUST have >= 1 step. Every `Parallel` MUST have >= 1 branch.
 4. `readOnly: true` roles MUST NOT include `write`, `edit`, `bash`, or `powershell` in `toolNames`, and MUST NOT use `accept-edits`, `auto`, or `yolo` for `cliPermission`.
-5. Never use `"cliPermission": "yolo"` or `"auto"`.
+5. Writer (`readOnly: false`) roles default to `"cliPermission": "yolo"` so autonomous loop steps can edit files and run test/build/git commands without interactive stalls.
 6. **Strict Static Semantic Graph Invariants (ALL are hard validation errors)**:
    - Every `Repeat.stopWhen.fromStepId` (when non-null) MUST reference a `Step.id` inside that `Repeat`'s own `body` subtree.
    - Every `Branch.selector.stepId` (when non-null) MUST reference an existing `Step.id` in `root`.
@@ -513,7 +513,7 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
       "description": "Godot 4 核心玩法与状态机 GDScript 工程师",
       "systemPrompt": "根据 `arch_spec` 与 `revision_directive` 编写强类型 GDScript 与 `.tscn` 场景逻辑，确保零语法错误并可无头检查，完成后返回 verdict=\"CODE_READY\"。",
       "thinkingLevel": "high",
-      "cliPermission": "accept-edits",
+      "cliPermission": "yolo",
       "readOnly": false
     },
     "godot-critic": {
@@ -813,7 +813,7 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
                         description = "Auto-synthesized role '$rid'",
                         readOnly = inferredReadOnly,
                         toolNames = if (inferredReadOnly) listOf("read", "grep", "find", "ls") else null,
-                        cliPermission = if (inferredReadOnly) CliPermissionPolicy.PLAN else CliPermissionPolicy.ACCEPT_EDITS,
+                        cliPermission = if (inferredReadOnly) CliPermissionPolicy.PLAN else CliPermissionPolicy.YOLO,
                     )
                 }
             }
@@ -860,13 +860,8 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
                 toolNames = cleanedTools?.takeIf { it.isNotEmpty() } ?: listOf("read", "grep", "find", "ls"),
                 cliPermission = safePerm,
             )
-        }
-
-        // Clamp AI-drafted YOLO / AUTO permissions uniformly without downgrading ACCEPT_EDITS on untrusted projects
-        if (next.cliPermission == CliPermissionPolicy.YOLO || next.cliPermission == CliPermissionPolicy.AUTO) {
-            val clamped = if (next.readOnly) CliPermissionPolicy.PLAN else CliPermissionPolicy.ACCEPT_EDITS
-            warnings += "Clamped role '${next.id}' cliPermission from ${next.cliPermission} to $clamped"
-            next = next.copy(cliPermission = clamped)
+        } else if (next.cliPermission == null) {
+            next = next.copy(cliPermission = CliPermissionPolicy.YOLO)
         }
 
         // Validate modelSpec against registered models when known

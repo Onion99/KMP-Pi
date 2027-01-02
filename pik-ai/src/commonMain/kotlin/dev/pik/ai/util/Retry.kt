@@ -76,22 +76,36 @@ internal fun hasReachedAllowanceLimitLine(text: String): Boolean {
 }
 
 private val TRANSIENT_PROVIDER_ERROR_SUBSTRINGS = listOf(
-    "429",
     "rate limit",
     "too many requests",
     "overloaded",
-    "500",
-    "502",
-    "503",
-    "504",
-    "520",
-    "524",
-    "525",
     "timeout",
     "timed out",
     "connection reset",
     "temporarily unavailable",
 )
+
+private val TRANSIENT_HTTP_STATUS_CODES = arrayOf("429", "500", "502", "503", "504", "520", "524", "525")
+
+private fun containsTransientHttpStatusCode(lower: String): Boolean {
+    val len = lower.length
+    for (code in TRANSIENT_HTTP_STATUS_CODES) {
+        var idx = lower.indexOf(code)
+        while (idx >= 0) {
+            val prevOk = idx == 0 || !lower[idx - 1].isLetterOrDigit()
+            val after = idx + code.length
+            val nextOk = after >= len || !lower[after].isLetterOrDigit()
+            if (prevOk && nextOk) {
+                // Reject obvious non-HTTP-status numeric contexts like "offset 429" or "line 500"
+                val beforeCtx = if (idx >= 7) lower.substring(idx - 7, idx) else lower.substring(0, idx)
+                val looksLikePos = beforeCtx.endsWith("offset ") || beforeCtx.endsWith("line ") || beforeCtx.endsWith("col ")
+                if (!looksLikePos) return true
+            }
+            idx = lower.indexOf(code, startIndex = idx + 1)
+        }
+    }
+    return false
+}
 
 /**
  * Classifies whether a failed provider error message represents a transient error that is safe
@@ -103,7 +117,7 @@ public fun isRetryableProviderErrorMessage(errorMessage: String?): Boolean {
     if (hasReachedAllowanceLimitLine(errorMessage)) return false
     if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_REGEX.containsMatchIn(errorMessage)) return false
     val lower = errorMessage.lowercase()
-    return TRANSIENT_PROVIDER_ERROR_SUBSTRINGS.any { it in lower }
+    return TRANSIENT_PROVIDER_ERROR_SUBSTRINGS.any { it in lower } || containsTransientHttpStatusCode(lower)
 }
 
 public fun isRetryableAssistantError(message: AssistantMessage): Boolean =
@@ -222,8 +236,10 @@ public suspend fun <T> withProviderRetry(
 /**
  * Pure-KMP RFC 9110 HTTP-date parser (IMF-fixdate `Wed, 21 Oct 2026 07:28:00 GMT` and asctime).
  */
+private val HTTP_DATE_WHITESPACE_REGEX: Regex = Regex("\\s+")
+
 internal fun parseHttpDateEpochMs(raw: String): Long? {
-    val tokens = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val tokens = raw.trim().split(HTTP_DATE_WHITESPACE_REGEX).filter { it.isNotEmpty() }
     val day: Int
     val month: Int
     val year: Int

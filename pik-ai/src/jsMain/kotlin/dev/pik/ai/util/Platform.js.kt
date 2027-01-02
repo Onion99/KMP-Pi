@@ -13,7 +13,9 @@ public actual fun getEnv(name: String): String? {
     return if (value == null || value == undefined) null else value.toString()
 }
 
-public actual fun createDefaultHttpClient(): HttpClient = HttpClient(Js)
+public actual fun createDefaultHttpClient(): HttpClient = HttpClient(Js) {
+    followRedirects = false
+}
 
 public actual fun formatIsoUtc(epochMillis: Long): String = formatIsoUtcCommon(epochMillis)
 

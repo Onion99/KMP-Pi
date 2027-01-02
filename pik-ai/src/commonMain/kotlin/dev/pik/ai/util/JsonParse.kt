@@ -91,7 +91,7 @@ internal fun truncateReceivedArgumentsForError(raw: String, maxChars: Int = MAX_
     return raw.substring(0, maxChars) + "\n... (truncated $omitted chars)"
 }
 
-private fun checkJsonNestingDepth(json: String, maxDepth: Int = MAX_JSON_NESTING_DEPTH) {
+internal fun checkJsonNestingDepth(json: String, maxDepth: Int = MAX_JSON_NESTING_DEPTH) {
     var depth = 0
     var inString = false
     var escaped = false

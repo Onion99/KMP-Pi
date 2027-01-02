@@ -28,11 +28,16 @@ import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.ref.createCleaner
 
 internal actual fun createNativeHttpClient(): HttpClient = HttpClient(CIO) {
+    followRedirects = false
     engine {
         requestTimeout = 0L
-        listOf("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-            .firstNotNullOfOrNull { name -> getEnv(name)?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } }
-            ?.let { proxyUrl -> runCatching { proxy = ProxyBuilder.http(Url(proxyUrl)) } }
+        val noProxyAll = (getEnv("NO_PROXY") ?: getEnv("no_proxy"))
+            ?.split(',')?.any { it.trim() == "*" } == true
+        if (!noProxyAll) {
+            listOf("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+                .firstNotNullOfOrNull { name -> getEnv(name)?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } }
+                ?.let { proxyUrl -> runCatching { proxy = ProxyBuilder.http(Url(proxyUrl)) } }
+        }
     }
 }
 

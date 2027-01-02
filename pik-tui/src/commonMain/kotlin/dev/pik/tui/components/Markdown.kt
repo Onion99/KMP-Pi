@@ -80,6 +80,7 @@ public class Markdown(
     private var cachedBlockRendered: ArrayList<List<String>> = ArrayList()
     private var completedPrefix: GrowingChunkedPrefix = GrowingChunkedPrefix()
     private var hasCompletedBlocks: Boolean = false
+    private var activeBlockSeparatedFromPrev: Boolean = true
 
     // Line-level incremental cache for a streaming trailing fenced code block (turns O(N^2) into O(N))
     private var trailFenceWidth: Int = -1
@@ -185,6 +186,7 @@ public class Markdown(
             cachedBlockRendered = ArrayList()
             completedPrefix = GrowingChunkedPrefix()
             hasCompletedBlocks = false
+            activeBlockSeparatedFromPrev = true
             clearTrailFenceCache()
             clearTrailListCache()
             clearTrailParaCache()
@@ -309,7 +311,7 @@ public class Markdown(
                 val prefixView = completedPrefix.snapshot()
                 val out: List<String> = CompositeMarkdownLines(
                     prefix = prefixView,
-                    hasSeparator = hasCompletedBlocks && fastStreamingTail.isNotEmpty(),
+                    hasSeparator = hasCompletedBlocks && activeBlockSeparatedFromPrev && fastStreamingTail.isNotEmpty(),
                     separator = emptyLine,
                     tail = fastStreamingTail,
                     bottomPad = paddingY,
@@ -321,7 +323,10 @@ public class Markdown(
             }
 
             val tailText = normalizedTail.toString()
-            val (tailBlocks, tailStarts) = splitTopLevelBlocksFrom(tailText, 0)
+            val splitTail = splitTopLevelBlocksFrom(tailText, 0)
+            val tailBlocks = splitTail.blocks
+            val tailStarts = splitTail.starts
+            val tailSeparated = splitTail.separatedFromPrev
 
             val trailingRendered: List<String> = if (tailBlocks.isEmpty()) {
                 clearTrailFenceCache()
@@ -364,7 +369,8 @@ public class Markdown(
                             cachedBlockRendered.add(renderedBlk)
                         }
                         if (renderedBlk.isNotEmpty()) {
-                            if (hasCompletedBlocks) {
+                            val needSep = if (i == 0) activeBlockSeparatedFromPrev else tailSeparated[i]
+                            if (hasCompletedBlocks && needSep) {
                                 completedPrefix.add(sepChunk)
                             }
                             completedPrefix.add(renderedBlk)
@@ -373,6 +379,7 @@ public class Markdown(
                     }
                     // Keep only the active trailing block (+ any trailing newlines) in normalizedTail
                     normalizedTail.deleteRange(0, tailStarts.last())
+                    activeBlockSeparatedFromPrev = tailSeparated.last()
                     clearTrailFenceCache()
                     clearTrailListCache()
                     clearTrailParaCache()
@@ -393,6 +400,7 @@ public class Markdown(
                     val startOfActive = tailStarts[0]
                     if (startOfActive > 0) {
                         normalizedTail.deleteRange(0, startOfActive)
+                        if (tailSeparated[0]) activeBlockSeparatedFromPrev = true
                         clearTrailFenceCache()
                         clearTrailListCache()
                         clearTrailParaCache()
@@ -425,7 +433,7 @@ public class Markdown(
             val prefixView = completedPrefix.snapshot()
             val out: List<String> = CompositeMarkdownLines(
                 prefix = prefixView,
-                hasSeparator = hasCompletedBlocks && trailingRendered.isNotEmpty(),
+                hasSeparator = hasCompletedBlocks && activeBlockSeparatedFromPrev && trailingRendered.isNotEmpty(),
                 separator = emptyLine,
                 tail = trailingRendered,
                 bottomPad = paddingY,
@@ -445,7 +453,10 @@ public class Markdown(
         val normalized = if ('\r' in fullRaw) fullRaw.replace("\r\n", "\n").replace('\r', '\n') else fullRaw
         tailEndedWithCr = fullRaw.endsWith('\r')
 
-        val (allBlocks, allStarts) = splitTopLevelBlocksFrom(normalized, 0)
+        val splitAll = splitTopLevelBlocksFrom(normalized, 0)
+        val allBlocks = splitAll.blocks
+        val allStarts = splitAll.starts
+        val allSeparated = splitAll.separatedFromPrev
         val canReusePrefix = sameLayout && cachedBlockRaw.isNotEmpty()
         var reusablePrefix = 0
         if (canReusePrefix) {
@@ -499,12 +510,13 @@ public class Markdown(
         for (idx in 0 until (nextBlockRendered.size - 1).coerceAtLeast(0)) {
             val blkLines = nextBlockRendered[idx]
             if (blkLines.isEmpty()) continue
-            if (hasCompletedBlocks) {
+            if (hasCompletedBlocks && allSeparated[idx]) {
                 completedPrefix.add(sepChunk)
             }
             completedPrefix.add(blkLines)
             hasCompletedBlocks = true
         }
+        activeBlockSeparatedFromPrev = if (allSeparated.isNotEmpty()) allSeparated.last() else true
 
         normalizedTail.clear()
         if (allStarts.isNotEmpty()) {
@@ -516,7 +528,7 @@ public class Markdown(
         val trailingRendered = nextBlockRendered.lastOrNull() ?: emptyList()
         val out: List<String> = CompositeMarkdownLines(
             prefix = completedPrefix.snapshot(),
-            hasSeparator = hasCompletedBlocks && trailingRendered.isNotEmpty(),
+            hasSeparator = hasCompletedBlocks && activeBlockSeparatedFromPrev && trailingRendered.isNotEmpty(),
             separator = emptyLine,
             tail = trailingRendered,
             bottomPad = paddingY,
@@ -1511,7 +1523,16 @@ public class Markdown(
                         }
                     }
                     if (!matched) {
-                        hasUnmatchedBracket = true
+                        // Only treat `[` as an open/unmatched link prefix if future appended characters could
+                        // still turn it into `[label](url)`: i.e., no `]` yet, `]` is at the very end of input,
+                        // or `](` already appeared with no closing `)` yet. Literal `[0]` / `[TODO]` followed by
+                        // a non-`(` char can never become a link and must NOT poison the streaming paragraph cache.
+                        val couldStillFormLink = cachedCloseBracket == -1 ||
+                            cachedCloseBracket == len - 1 ||
+                            (cachedCloseBracket + 1 < len && input[cachedCloseBracket + 1] == '(' && cachedCloseParen == -1)
+                        if (couldStillFormLink) {
+                            hasUnmatchedBracket = true
+                        }
                         sb.append('[')
                         i++
                     }
@@ -2226,17 +2247,30 @@ public class Markdown(
         return null
     }
 
+    private class SplitBlocks(
+        val blocks: List<String>,
+        val starts: IntArray,
+        val separatedFromPrev: BooleanArray,
+    )
+
     /**
      * Splits normalized markdown starting from [startPos] into independent top-level blocks separated
-     * by blank lines outside fenced code blocks, returning both block substrings and their start offsets.
+     * by blank lines OR structural code-fence boundaries outside fenced code blocks, preserving
+     * whether each block was preceded by a blank line so visual spacing stays 100% identical while
+     * allowing lead-in text + tight fenced code blocks (`"Here is the fix:\n```kotlin\n..."`) to
+     * hit the O(delta) streaming fence fast path.
      */
-    private fun splitTopLevelBlocksFrom(normalized: String, startPos: Int): Pair<List<String>, IntArray> {
-        if (startPos >= normalized.length) return emptyList<String>() to IntArray(0)
+    private fun splitTopLevelBlocksFrom(normalized: String, startPos: Int): SplitBlocks {
+        if (startPos >= normalized.length) return SplitBlocks(emptyList(), IntArray(0), BooleanArray(0))
         val blocks = mutableListOf<String>()
         val starts = mutableListOf<Int>()
+        val seps = mutableListOf<Boolean>()
         var openFence: String? = null
         var blockStart = -1
         var blockEnd = -1
+        var blockSep = false
+        var sawBlank = false
+        var justClosedFence = false
 
         var pos = startPos
         val len = normalized.length
@@ -2253,18 +2287,38 @@ public class Markdown(
                 blockEnd = lineEnd
                 if (!isBlank && isClosingFenceLine(normalized, trimStart, trimEnd, openFence)) {
                     openFence = null
+                    justClosedFence = true
                 }
             } else if (isBlank) {
                 if (blockStart >= 0) {
                     blocks += normalized.substring(blockStart, blockEnd)
                     starts += blockStart
+                    seps += blockSep
                     blockStart = -1
                     blockEnd = -1
                 }
+                sawBlank = true
+                justClosedFence = false
             } else {
-                if (blockStart < 0) blockStart = pos
-                blockEnd = lineEnd
                 val detected = extractOpeningFence(normalized, trimStart, trimEnd)
+                if (blockStart >= 0 && (detected != null || justClosedFence)) {
+                    // Tight transition into or out of a fenced code block without a blank line:
+                    // split into a separate streaming block with separatedFromPrev = false.
+                    blocks += normalized.substring(blockStart, blockEnd)
+                    starts += blockStart
+                    seps += blockSep
+                    blockStart = pos
+                    blockEnd = lineEnd
+                    blockSep = false
+                } else {
+                    if (blockStart < 0) {
+                        blockStart = pos
+                        blockSep = sawBlank
+                    }
+                    blockEnd = lineEnd
+                }
+                sawBlank = false
+                justClosedFence = false
                 if (detected != null) {
                     openFence = detected
                 }
@@ -2276,8 +2330,9 @@ public class Markdown(
         if (blockStart >= 0) {
             blocks += normalized.substring(blockStart, blockEnd)
             starts += blockStart
+            seps += blockSep
         }
-        return blocks to IntArray(starts.size) { starts[it] }
+        return SplitBlocks(blocks, IntArray(starts.size) { starts[it] }, BooleanArray(seps.size) { seps[it] })
     }
 
     private fun renderMarkdownBlocks(markdown: String, width: Int): List<String> {

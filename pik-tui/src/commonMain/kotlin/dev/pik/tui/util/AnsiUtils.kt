@@ -916,7 +916,21 @@ private fun isSafeRenderedEscape(str: String, start: Int, end: Int): Boolean {
             }
             true
         }
-        ']' -> len >= 5 && str[start + 2] == '8' && str[start + 3] == ';' // Allow only OSC-8 hyperlinks
+        ']' -> {
+            // Allow only OSC-8 hyperlinks (`\x1b]8;params;uri\x07` or `\x1b]8;params;uri\x1b\\`)
+            // and reject any C0/DEL/8-bit C1 controls (e.g. U+009C ST / U+009D OSC / U+009B CSI) inside payload.
+            if (len < 5 || str[start + 2] != '8' || str[start + 3] != ';') return false
+            val payloadEnd = when {
+                str[end - 1] == '\u0007' -> end - 1
+                len >= 6 && str[end - 2] == '\u001B' && str[end - 1] == '\\' -> end - 2
+                else -> return false
+            }
+            for (k in (start + 4) until payloadEnd) {
+                val code = str[k].code
+                if (code < 0x20 || code == 0x7F || code in 0x80..0x9F) return false
+            }
+            true
+        }
         else -> false
     }
 }

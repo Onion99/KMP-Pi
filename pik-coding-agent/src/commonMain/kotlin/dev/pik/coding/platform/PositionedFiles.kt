@@ -37,6 +37,14 @@ internal interface PersistentAppendFiles {
     fun openAppendWriter(path: String): AppendWriter
 }
 
+/**
+ * Optional streaming atomic writer for private files (0600 on POSIX), avoiding monolithic
+ * multi-megabyte String/ByteArray copies during session log rewrites.
+ */
+internal interface StreamingPrivateFiles {
+    fun writePrivateStreaming(path: String, writer: (appendLine: (String) -> Unit) -> Unit)
+}
+
 internal fun FileSystem.positionedFiles(): PositionedFiles? = when (this) {
     is PositionedFiles -> this
     is InMemoryFileSystem -> positioned
@@ -50,6 +58,8 @@ internal fun FileSystem.directoryScanner(): DirectoryScanner? = when (this) {
 }
 
 internal fun FileSystem.persistentAppendFiles(): PersistentAppendFiles? = this as? PersistentAppendFiles
+
+internal fun FileSystem.streamingPrivateFiles(): StreamingPrivateFiles? = this as? StreamingPrivateFiles
 
 internal fun FileSystem.needsLineSeparator(path: String): Boolean {
     val reader = positionedFiles() ?: return true
