@@ -484,6 +484,12 @@ HARD VALIDATION INVARIANTS (MUST SATISFY):
 3. `Branch` MUST have at least one entry in `cases` or a non-null `otherwise`. Every `Sequence` MUST have >= 1 step. Every `Parallel` MUST have >= 1 branch.
 4. `readOnly: true` roles MUST NOT include `write`, `edit`, `bash`, or `powershell` in `toolNames`, and MUST NOT use `accept-edits`, `auto`, or `yolo` for `cliPermission`.
 5. Never use `"cliPermission": "yolo"` or `"auto"`.
+6. **Strict Static Semantic Graph Invariants (ALL are hard validation errors)**:
+   - Every `Repeat.stopWhen.fromStepId` (when non-null) MUST reference a `Step.id` inside that `Repeat`'s own `body` subtree.
+   - Every `Branch.selector.stepId` (when non-null) MUST reference an existing `Step.id` in `root`.
+   - Every key in `Step.readSlots` MUST be declared in `initialBlackboard`, a `Step.writeSlot`, or a `Repeat.emitOnExitSlot`.
+   - Every `TriggerPolicy.OnMailbox.channel` and `Step.consumeMailbox` MUST have a matching `Step.publishToMailbox` or `Repeat.closeMailboxesOnExit` (or `idleTimeoutMs`, or live inside a `FIRST_COMPLETE_CANCEL_OTHERS` parallel).
+   - Never copy a role's `systemPrompt` verbatim into `Step.promptTemplate`; leave `promptTemplate` empty `""` to inherit `role.systemPrompt` or provide a concise stage-specific instruction.
 
 COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
 {
@@ -553,7 +559,8 @@ COMPACT CANONICAL EXAMPLE (Domain Studio Pattern):
               "id": "step-critic",
               "roleId": "godot-critic",
               "promptTemplate": "审查切片实现质量与完整性，输出 APPROVED 或 REVISE_LOGIC。",
-              "readSlots": ["arch_spec"]
+              "readSlots": ["arch_spec"],
+              "writeSlot": "revision_directive"
             },
             {
               "type": "branch",

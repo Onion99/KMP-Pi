@@ -1,5 +1,7 @@
 package dev.pik.coding.modes.interactive.loop
 
+import dev.pik.coding.i18n.PikI18n
+import dev.pik.coding.i18n.PikLocale
 import dev.pik.coding.i18n.S
 import dev.pik.coding.loop.AstPath
 import dev.pik.coding.loop.BranchSelector
@@ -11,12 +13,15 @@ import dev.pik.coding.loop.LoopPlan
 import dev.pik.coding.loop.LoopRoleStore
 import dev.pik.coding.loop.LoopStudioDraft
 import dev.pik.coding.loop.LoopStudioHistory
+import dev.pik.coding.loop.LoopValidationIssue
 import dev.pik.coding.loop.LoopValidationResult
 import dev.pik.coding.loop.RoleEntry
 import dev.pik.coding.loop.RoleSource
+import dev.pik.coding.loop.RoleSpec
 import dev.pik.coding.loop.StopCondition
 import dev.pik.coding.loop.TriggerPolicy
 import dev.pik.coding.modes.interactive.InteractiveTheme
+import dev.pik.coding.modes.interactive.uiRenderVersion
 import dev.pik.coding.platform.FileSystem
 import dev.pik.coding.platform.defaultFileSystem
 import dev.pik.tui.components.BRAILLE_SPINNER_FRAMES
@@ -74,6 +79,10 @@ public class LoopStudioModal(
     private val onOpenTemplatePicker: (onLoaded: (LoopStudioDraft) -> Unit) -> Unit = {},
     private val onOpenNarrowAiDraftInput: ((initialPrompt: String, onSubmit: (String) -> Unit) -> Unit)? = null,
     private val onSavePlan: (draft: LoopStudioDraft, onSaved: (String) -> Unit) -> Unit = { _, _ -> },
+    private val onQuickSaveInPlace: ((draft: LoopStudioDraft, onSaved: (String) -> Unit) -> Boolean)? = null,
+    private val onQuickEditRolePrompt: ((entry: RoleEntry, onDone: (String) -> Unit) -> Unit)? = null,
+    private val onQuickEditStepPrompt: ((step: LoopNode.Step, onDone: (String) -> Unit) -> Unit)? = null,
+    private val onPreviewStepDryRun: ((step: LoopNode.Step, role: RoleSpec, plan: LoopPlan) -> Unit)? = null,
     private val onLaunch: (plan: LoopPlan) -> Unit = {},
     private val onClose: () -> Unit = {},
     initialStatusBanner: String? = null,
@@ -107,9 +116,151 @@ public class LoopStudioModal(
 
     private var cachedValidation: LoopValidationResult = initialDraft.validate(cwd, projectTrusted, fs)
     private var cachedFlatRows: List<FlatAstRow> = initialDraft.flattenAst(cachedValidation)
+    private var cachedAstIndexByPath: Map<AstPath, Int> = buildAstIndexMap(cachedFlatRows)
+    private var cachedFirstIssueByNodePath: Map<String, LoopValidationIssue> = buildFirstIssueMap(cachedValidation)
+
+    // Derived Role-list cache keyed by (draftRef, filterQuery)
+    private var cachedRolesDraftRef: LoopStudioDraft? = null
+    private var cachedRolesFilterQuery: String = "\u0000"
+    private var cachedVisibleRoles: List<RoleEntry> = emptyList()
+    private var cachedVisibleRoleIndexById: Map<String, Int> = emptyMap()
+    private var cachedRoleDisplayEntries: List<RoleEntry?> = emptyList()
+    private var cachedRoleDisplayIndexById: Map<String, Int> = emptyMap()
+
+    // Per-item Role row, selected-row, inspector & static chrome caches (zero listOf boxing)
+    private var cachedRoleLinesDraftRef: LoopStudioDraft? = null
+    private var cachedRoleLinesFilter: String = "\u0000"
+    private var cachedRoleLinesWidth: Int = -1
+    private var cachedRoleLinesThemeVer: Long = -1L
+    private var cachedRoleLinesLocale: PikLocale? = null
+    private var cachedRoleLinesPad: Boolean = false
+    private var cachedUnselectedRoleLines: Array<String?> = emptyArray()
+    private var cachedSelectedRoleLinesFocused: Array<String?> = emptyArray()
+    private var cachedSelectedRoleLinesUnfocused: Array<String?> = emptyArray()
+    private var cachedRoleInspectorById: HashMap<String, Array<String>> = HashMap()
+    private var cachedRoleHeaderFocused: String? = null
+    private var cachedRoleHeaderUnfocused: String? = null
+    private var cachedRoleFilterIdleLine: String? = null
+    private var cachedRoleFooterLine: String? = null
+    private var cachedRoleEmptyRow: String = ""
+
+    // Per-item AST row, selected-row, inspector & static chrome caches (zero listOf boxing)
+    private var cachedAstLinesDraftRef: LoopStudioDraft? = null
+    private var cachedAstLinesWidth: Int = -1
+    private var cachedAstLinesThemeVer: Long = -1L
+    private var cachedAstLinesLocale: PikLocale? = null
+    private var cachedAstLinesPad: Boolean = false
+    private var cachedUnselectedAstLines: Array<String?> = emptyArray()
+    private var cachedSelectedAstLinesFocused: Array<String?> = emptyArray()
+    private var cachedSelectedAstLinesUnfocused: Array<String?> = emptyArray()
+    private var cachedAstInspectorByIdx: Array<Array<String>?> = emptyArray()
+    private var cachedAstHeaderFocused: String? = null
+    private var cachedAstHeaderUnfocused: String? = null
+    private var cachedAstFooterLine: String? = null
+    private var cachedAstEmptyRow: String = ""
+
+    // Primitive-keyed pane caches (zero listOf allocations)
+    private var cachedLeftDraftRef: LoopStudioDraft? = null
+    private var cachedLeftFilter: String = "\u0000"
+    private var cachedLeftRoleId: String? = null
+    private var cachedLeftFocused: Boolean = false
+    private var cachedLeftWidth: Int = -1
+    private var cachedLeftRows: Int = -1
+    private var cachedLeftIncludeFooter: Boolean = false
+    private var cachedLeftThemeVer: Long = -1L
+    private var cachedLeftLocale: PikLocale? = null
+    private var cachedLeftLines: List<String>? = null
+
+    private var cachedRightDraftRef: LoopStudioDraft? = null
+    private var cachedRightAstPath: AstPath? = null
+    private var cachedRightFocused: Boolean = false
+    private var cachedRightWidth: Int = -1
+    private var cachedRightRows: Int = -1
+    private var cachedRightIncludeFooter: Boolean = false
+    private var cachedRightThemeVer: Long = -1L
+    private var cachedRightLocale: PikLocale? = null
+    private var cachedRightLines: List<String>? = null
+
+    // Dirty-row compositor cache (reuses unchanged left+sep+right strings across cursor moves)
+    private var prevComposeWidth: Int = -1
+    private var prevComposeThemeVer: Long = -1L
+    private var prevComposeRows: Int = -1
+    private var prevComposeLeft: Array<String?> = emptyArray()
+    private var prevComposeRight: Array<String?> = emptyArray()
+    private var prevComposeJoined: Array<String?> = emptyArray()
+
+    // Static chrome line caches (hero, rules, goal, validation gate, footer)
+    private var cachedWideRuleWidth: Int = -1
+    private var cachedWideRuleThemeVer: Long = -1L
+    private var cachedWideRuleLine: String = ""
+    private var cachedLeftRuleWidth: Int = -1
+    private var cachedLeftRuleThemeVer: Long = -1L
+    private var cachedLeftRuleLine: String = ""
+    private var cachedRightRuleWidth: Int = -1
+    private var cachedRightRuleThemeVer: Long = -1L
+    private var cachedRightRuleLine: String = ""
+    private var cachedSepThemeVer: Long = -1L
+    private var cachedSepStr: String = ""
+    private var cachedEmptyLeftWidth: Int = -1
+    private var cachedEmptyLeftStr: String = ""
+    private var cachedEmptyRightWidth: Int = -1
+    private var cachedEmptyRightStr: String = ""
+
+    private var cachedBottomDraftRef: LoopStudioDraft? = null
+    private var cachedBottomWidth: Int = -1
+    private var cachedBottomThemeVer: Long = -1L
+    private var cachedBottomLocale: PikLocale? = null
+    private var cachedBottomGoal: String = "\u0000"
+    private var cachedBottomValidation: LoopValidationResult? = null
+    private var cachedStaticBottomLines: List<String>? = null
+
+    private var cachedHeroWidth: Int = -1
+    private var cachedHeroThemeVer: Long = -1L
+    private var cachedHeroLocale: PikLocale? = null
+    private var cachedHeroPrompt: String = "\u0000"
+    private var cachedHeroLines: List<String>? = null
 
     private var lastRenderWidth: Int = 112
     private var lastWasNarrow: Boolean = false
+
+    private fun buildAstIndexMap(rows: List<FlatAstRow>): Map<AstPath, Int> {
+        val map = HashMap<AstPath, Int>(rows.size * 2)
+        for (i in rows.indices) {
+            map[rows[i].path] = i
+        }
+        return map
+    }
+
+    private fun buildFirstIssueMap(validation: LoopValidationResult): Map<String, LoopValidationIssue> {
+        if (validation.issues.isEmpty()) return emptyMap()
+        val map = HashMap<String, LoopValidationIssue>(validation.issues.size * 2)
+        for (issue in validation.issues) {
+            val nodePath = extractValidatorPrefix(issue.path)
+            if (nodePath !in map || (issue.severity == dev.pik.coding.loop.ValidationSeverity.ERROR && map[nodePath]?.severity != dev.pik.coding.loop.ValidationSeverity.ERROR)) {
+                map[nodePath] = issue
+            }
+        }
+        return map
+    }
+
+    private fun extractValidatorPrefix(issuePath: String): String {
+        if (!issuePath.startsWith("root")) return issuePath
+        var cur = issuePath
+        val stopIdx = cur.indexOf(".stopWhen")
+        if (stopIdx > 0) cur = cur.substring(0, stopIdx)
+        val suffixes = listOf(
+            ".roleId", ".promptTemplate", ".readSlots", ".consumeMailbox", ".selector",
+            ".verifier", ".steps", ".branches", ".guardrails",
+            ".trigger", ".stopWhen", ".workspace", ".trackId",
+        )
+        for (s in suffixes) {
+            if (cur.endsWith(s)) {
+                cur = cur.removeSuffix(s)
+                break
+            }
+        }
+        return cur
+    }
 
     init {
         val ordered = draft.orderedRolesForDisplay()
@@ -258,13 +409,24 @@ public class LoopStudioModal(
     private fun recomputeDerived() {
         cachedValidation = draft.validate(cwd, projectTrusted, fs)
         cachedFlatRows = draft.flattenAst(cachedValidation)
-        if (cachedFlatRows.none { it.path == selectedAstPath }) {
+        cachedAstIndexByPath = buildAstIndexMap(cachedFlatRows)
+        cachedFirstIssueByNodePath = buildFirstIssueMap(cachedValidation)
+        if (selectedAstPath !in cachedAstIndexByPath) {
             selectedAstPath = cachedFlatRows.firstOrNull()?.path ?: AstPath.ROOT
         }
         val filteredRoles = visibleRoles()
         if (selectedRoleId == null || filteredRoles.none { it.spec.id == selectedRoleId }) {
             selectedRoleId = filteredRoles.firstOrNull()?.spec?.id
         }
+        invalidateRenderCaches()
+    }
+
+    private fun invalidateRenderCaches() {
+        cachedLeftLines = null
+        cachedRightLines = null
+        cachedStaticBottomLines = null
+        cachedHeroLines = null
+        prevComposeRows = -1
     }
 
     private fun mutateDraft(transform: (LoopStudioDraft) -> Pair<LoopStudioDraft, AstPath?>, banner: String? = null) {
@@ -282,29 +444,68 @@ public class LoopStudioModal(
     }
 
     private fun syncSelectedRoleToFocusedStep() {
-        val row = cachedFlatRows.firstOrNull { it.path == selectedAstPath } ?: return
-        val rid = row.roleId ?: return
+        val idx = cachedAstIndexByPath[selectedAstPath] ?: return
+        val rid = cachedFlatRows[idx].roleId ?: return
         if (rid in draft.roles) {
             selectedRoleId = rid
         }
     }
 
-    private fun visibleRoles(): List<RoleEntry> {
+    private fun ensureRoleListCache() {
+        val q = roleFilterBuf.value
+        if (cachedRolesDraftRef === draft && cachedRolesFilterQuery == q) return
         val ordered = draft.orderedRolesForDisplay()
-        val q = roleFilterBuf.value.trim().lowercase()
-        if (q.isEmpty()) return ordered
-        return ordered.filter { entry ->
-            val s = entry.spec
-            q in s.id.lowercase() ||
-                q in s.description.lowercase() ||
-                (s.modelSpec?.lowercase()?.contains(q) == true) ||
-                q in entry.source.name.lowercase()
+        val norm = q.trim().lowercase()
+        val filtered = if (norm.isEmpty()) {
+            ordered
+        } else {
+            ordered.filter { entry ->
+                val s = entry.spec
+                norm in s.id.lowercase() ||
+                    norm in s.description.lowercase() ||
+                    (s.modelSpec?.lowercase()?.contains(norm) == true) ||
+                    norm in entry.source.name.lowercase()
+            }
         }
+        val usedIds = draft.usedRoleIds()
+        val filterActive = norm.isNotEmpty()
+        val displayEntries = ArrayList<RoleEntry?>(filtered.size + 1)
+        val indexById = HashMap<String, Int>(filtered.size * 2)
+        var insertedDivider = false
+        for (entry in filtered) {
+            val isUsed = entry.spec.id in usedIds
+            if (!filterActive && !isUsed && !insertedDivider && displayEntries.isNotEmpty()) {
+                displayEntries += null
+                insertedDivider = true
+            }
+            indexById[entry.spec.id] = displayEntries.size
+            displayEntries += entry
+        }
+        val visibleIndexById = HashMap<String, Int>(filtered.size * 2)
+        for (i in filtered.indices) {
+            visibleIndexById[filtered[i].spec.id] = i
+        }
+        cachedRolesDraftRef = draft
+        cachedRolesFilterQuery = q
+        cachedVisibleRoles = filtered
+        cachedVisibleRoleIndexById = visibleIndexById
+        cachedRoleDisplayEntries = displayEntries
+        cachedRoleDisplayIndexById = indexById
+    }
+
+    private fun visibleRoles(): List<RoleEntry> {
+        ensureRoleListCache()
+        return cachedVisibleRoles
     }
 
     private fun isNarrowWidth(width: Int): Boolean = width < 88
 
-    override fun invalidate() {}
+    override fun invalidate() {
+        cachedRolesDraftRef = null
+        cachedRoleLinesDraftRef = null
+        cachedAstLinesDraftRef = null
+        invalidateRenderCaches()
+    }
 
     override fun handleMouse(event: MouseEvent, localRow: Int, localCol: Int): Boolean {
         if (event.kind == MouseEventKind.WHEEL_UP || event.kind == MouseEventKind.WHEEL_DOWN) {
@@ -322,7 +523,7 @@ public class LoopStudioModal(
     private fun moveRoleSelection(delta: Int) {
         val roles = visibleRoles()
         if (roles.isEmpty()) return
-        val cur = roles.indexOfFirst { it.spec.id == selectedRoleId }.let { if (it < 0) 0 else it }
+        val cur = selectedRoleId?.let { cachedVisibleRoleIndexById[it] } ?: 0
         val next = (cur + delta + roles.size) % roles.size
         selectedRoleId = roles[next].spec.id
         escCloseArmed = false
@@ -330,7 +531,7 @@ public class LoopStudioModal(
 
     private fun moveAstSelection(delta: Int) {
         if (cachedFlatRows.isEmpty()) return
-        val cur = cachedFlatRows.indexOfFirst { it.path == selectedAstPath }.let { if (it < 0) 0 else it }
+        val cur = cachedAstIndexByPath[selectedAstPath] ?: 0
         val next = (cur + delta + cachedFlatRows.size) % cachedFlatRows.size
         selectedAstPath = cachedFlatRows[next].path
         syncSelectedRoleToFocusedStep()
@@ -384,8 +585,13 @@ public class LoopStudioModal(
             }
             "ctrl+s" -> {
                 if (aiDrafting) return
-                onSavePlan(draft) { savedPath ->
+                val handledInPlace = onQuickSaveInPlace?.invoke(draft) { savedPath ->
                     markPlanSaved(savedPath = savedPath)
+                } == true
+                if (!handledInPlace) {
+                    onSavePlan(draft) { savedPath ->
+                        markPlanSaved(savedPath = savedPath)
+                    }
                 }
                 return
             }
@@ -577,6 +783,31 @@ public class LoopStudioModal(
                     }
                 }
             }
+            parsed == "ctrl+e" -> {
+                val entry = selectedRoleId?.let { draft.roles[it] } ?: return
+                val quickEdit = onQuickEditRolePrompt
+                if (quickEdit != null) {
+                    quickEdit.invoke(entry) { updatedPrompt ->
+                        val nextSpec = entry.spec.copy(systemPrompt = updatedPrompt.trim().takeIf { it.isNotEmpty() })
+                        mutateDraft(
+                            transform = { d -> d.upsertRole(entry.copy(spec = nextSpec)) to selectedAstPath },
+                            banner = S.studioRolePromptUpdatedBanner(entry.spec.id),
+                        )
+                    }
+                } else {
+                    onEditRole(entry) { updated ->
+                        mutateDraft(
+                            transform = { d -> d.upsertRole(updated) to selectedAstPath },
+                            banner = S.studioUpdatedRoleBanner(updated.spec.id),
+                        )
+                        selectedRoleId = updated.spec.id
+                    }
+                }
+            }
+            parsed == "s" -> triggerSyncDriftedRoles(preferSelectedOnly = true)
+            parsed == "v" -> triggerDryRunPreview()
+            parsed == "j" -> jumpToNextIssue()
+            parsed == "f" -> triggerAutoFixSemanticIssues()
             parsed == "w" -> triggerBatchSaveAiRoles()
             parsed == "t" -> openTemplatePicker()
             parsed == "g" -> {
@@ -697,6 +928,28 @@ public class LoopStudioModal(
                     banner = S.studioDeletedNodeBanner,
                 )
             }
+            parsed == "ctrl+e" -> {
+                val node = draft.nodeAt(selectedAstPath) ?: return
+                if (node is LoopNode.Step && onQuickEditStepPrompt != null) {
+                    onQuickEditStepPrompt.invoke(node) { updatedPrompt ->
+                        val nextStep = node.copy(promptTemplate = updatedPrompt.trim())
+                        mutateDraft(
+                            transform = { d -> d.replaceNodeAt(selectedAstPath, nextStep) to selectedAstPath },
+                            banner = S.studioStepTaskUpdatedBanner(node.id),
+                        )
+                    }
+                } else {
+                    onEditNode(node, draft.orderedRolesForDisplay()) { updated ->
+                        mutateDraft(
+                            transform = { d -> d.replaceNodeAt(selectedAstPath, updated) to selectedAstPath },
+                            banner = S.studioUpdatedNodeBanner(updated.id),
+                        )
+                    }
+                }
+            }
+            parsed == "v" -> triggerDryRunPreview()
+            parsed == "j" -> jumpToNextIssue()
+            parsed == "f" -> triggerAutoFixSemanticIssues()
             parsed == "w" -> triggerBatchSaveAiRoles()
             parsed == "t" -> openTemplatePicker()
             parsed == "g" -> {
@@ -716,6 +969,88 @@ public class LoopStudioModal(
             draft = draft.copy(goal = goalBuf.value, dirty = true)
             escCloseArmed = false
         }
+    }
+
+    private fun triggerAutoFixSemanticIssues() {
+        val (fixed, count) = draft.autoFixSemanticIssues(syncDriftedRoles = true)
+        if (count <= 0) {
+            statusBanner = S.studioNoFixableIssuesBanner
+            statusBannerIsError = false
+            return
+        }
+        history.record(draft)
+        draft = fixed
+        escCloseArmed = false
+        recomputeDerived()
+        syncSelectedRoleToFocusedStep()
+        statusBanner = S.studioAutoFixedBanner(count)
+        statusBannerIsError = false
+    }
+
+    private fun jumpToNextIssue() {
+        val issueRows = cachedFlatRows.filter { it.errorCount > 0 || it.warningCount > 0 }
+        if (issueRows.isEmpty()) {
+            val firstGlobal = cachedValidation.issues.firstOrNull()
+            if (firstGlobal != null) {
+                statusBanner = S.studioJumpedToIssueBanner(firstGlobal.path, firstGlobal.message)
+                statusBannerIsError = firstGlobal.severity == dev.pik.coding.loop.ValidationSeverity.ERROR
+            } else {
+                statusBanner = S.studioNoIssuesBanner
+                statusBannerIsError = false
+            }
+            return
+        }
+        val curIdx = issueRows.indexOfFirst { it.path == selectedAstPath }
+        val targetRow = issueRows[(curIdx + 1) % issueRows.size]
+        selectedAstPath = targetRow.path
+        focus = StudioFocus.STEPS
+        narrowTab = StudioNarrowTab.STEPS
+        syncSelectedRoleToFocusedStep()
+        val firstIssue = cachedFirstIssueByNodePath[targetRow.validatorPath]
+        statusBanner = S.studioJumpedToIssueBanner(
+            firstIssue?.path ?: targetRow.validatorPath,
+            firstIssue?.message ?: targetRow.node.id,
+        )
+        statusBannerIsError = targetRow.errorCount > 0
+    }
+
+    private fun triggerSyncDriftedRoles(preferSelectedOnly: Boolean) {
+        val drifted = draft.driftedRoleIds()
+        if (drifted.isEmpty()) {
+            statusBanner = S.studioNoDriftedRolesBanner
+            statusBannerIsError = false
+            return
+        }
+        val selId = selectedRoleId
+        if (preferSelectedOnly && selId != null && selId in drifted) {
+            mutateDraft(
+                transform = { d -> d.syncRoleFromDisk(selId) to selectedAstPath },
+                banner = S.studioSyncedRoleBanner(selId),
+            )
+            return
+        }
+        val (synced, count) = draft.syncAllDriftedRolesFromDisk()
+        if (count > 0) {
+            history.record(draft)
+            draft = synced
+            escCloseArmed = false
+            recomputeDerived()
+            syncSelectedRoleToFocusedStep()
+            statusBanner = S.studioSyncedAllRolesBanner(count)
+            statusBannerIsError = false
+        }
+    }
+
+    private fun triggerDryRunPreview() {
+        val cb = onPreviewStepDryRun ?: return
+        val step = (draft.nodeAt(selectedAstPath) as? LoopNode.Step)
+            ?: cachedFlatRows.firstOrNull { it.node is LoopNode.Step }?.node as? LoopNode.Step
+            ?: return
+        val role = draft.roles[step.roleId]?.spec ?: return
+        val finalGoal = goalBuf.value.trim().ifEmpty { draft.goal.trim() }
+        val plan = draft.copy(goal = finalGoal.ifEmpty { "Advance current workspace task" })
+            .toLoopPlan(pruneUnusedRoles = true)
+        cb.invoke(step, role, plan)
     }
 
     private fun triggerBatchSaveAiRoles() {
@@ -795,41 +1130,137 @@ public class LoopStudioModal(
         return if (narrow) renderNarrow(safeW) else renderWide(safeW)
     }
 
+    private fun padExactWidth(styled: String, width: Int): String =
+        truncateToWidth(styled, width, ellipsis = "…", pad = true)
+
     private fun renderWide(width: Int): List<String> {
-        val out = ArrayList<String>(30)
-
-        // 1. Hero Top Strip: 一句话 AI 起草
-        out.addAll(renderAiDraftHeroStrip(width))
-
-        // Optional status banner (AI completion / warning / undo feedback)
-        statusBanner?.let { msg ->
-            val styled = if (statusBannerIsError) InteractiveTheme.error(msg) else InteractiveTheme.success(msg)
-            out += truncateToWidth(styled, width)
-        }
-        out += InteractiveTheme.borderSubtle("─".repeat(width))
-
-        // 2. Middle Split Panes (Left ~39% Roles | Vertical Hairline | Right ~61% Blueprint AST)
+        val themeVer = uiRenderVersion()
+        val locale = PikI18n.locale
         val leftW = ((width * 39) / 100).coerceIn(30, 50)
         val rightW = (width - leftW - 3).coerceAtLeast(34)
-        val targetViewportRows = (viewportHeightProvider() - 12).coerceIn(10, 22)
-        val middleRows = targetViewportRows
+        val middleRows = (viewportHeightProvider() - 12).coerceIn(10, 22)
 
-        val leftLines = buildRolesPane(width = leftW, totalRows = middleRows, includeFooter = true)
-        val rightLines = buildStepsPane(width = rightW, totalRows = middleRows, includeFooter = true)
-
-        val sep = " " + InteractiveTheme.muted("│") + " "
-        val rowCount = maxOf(leftLines.size, rightLines.size)
-        for (i in 0 until rowCount) {
-            val l = truncateToWidth(leftLines.getOrElse(i) { "" }, leftW, ellipsis = "…", pad = true)
-            val r = truncateToWidth(rightLines.getOrElse(i) { "" }, rightW, ellipsis = "…", pad = true)
-            out += l + sep + r
+        // 1. Hero Top Strip: 一句话 AI 起草 (primitive-keyed cache when idle & unfocused)
+        val heroLines: List<String> = if (!aiDrafting && focus != StudioFocus.AI_DRAFT) {
+            val promptVal = aiDraftBuf.value
+            val cached = cachedHeroLines
+            if (cached != null &&
+                cachedHeroWidth == width &&
+                cachedHeroThemeVer == themeVer &&
+                cachedHeroLocale == locale &&
+                cachedHeroPrompt == promptVal
+            ) {
+                cached
+            } else {
+                val built = renderAiDraftHeroStrip(width)
+                cachedHeroWidth = width
+                cachedHeroThemeVer = themeVer
+                cachedHeroLocale = locale
+                cachedHeroPrompt = promptVal
+                cachedHeroLines = built
+                built
+            }
+        } else {
+            renderAiDraftHeroStrip(width)
         }
 
-        // 3. Bottom Goal + Live Validation Gate + Global Hints
-        out += InteractiveTheme.borderSubtle("─".repeat(width))
-        out += renderGoalRow(width)
-        out += renderValidationGateRow(width)
-        out += renderGlobalFooterWide(width)
+        if (cachedWideRuleWidth != width || cachedWideRuleThemeVer != themeVer) {
+            cachedWideRuleLine = InteractiveTheme.borderSubtle("─".repeat(width))
+            cachedWideRuleWidth = width
+            cachedWideRuleThemeVer = themeVer
+        }
+
+        // 2. Middle Split Panes (Left ~39% Roles | Vertical Hairline | Right ~61% Blueprint AST)
+        val leftLines = buildRolesPaneCached(width = leftW, totalRows = middleRows, includeFooter = true, themeVer = themeVer, locale = locale)
+        val rightLines = buildStepsPaneCached(width = rightW, totalRows = middleRows, includeFooter = true, themeVer = themeVer, locale = locale)
+
+        if (cachedSepThemeVer != themeVer) {
+            cachedSepStr = " " + InteractiveTheme.muted("│") + " "
+            cachedSepThemeVer = themeVer
+        }
+        val sep = cachedSepStr
+        val rowCount = maxOf(leftLines.size, rightLines.size)
+        if (cachedEmptyLeftWidth != leftW) {
+            cachedEmptyLeftStr = " ".repeat(leftW)
+            cachedEmptyLeftWidth = leftW
+        }
+        if (cachedEmptyRightWidth != rightW) {
+            cachedEmptyRightStr = " ".repeat(rightW)
+            cachedEmptyRightWidth = rightW
+        }
+        val emptyLeft = cachedEmptyLeftStr
+        val emptyRight = cachedEmptyRightStr
+
+        if (prevComposeWidth != width || prevComposeThemeVer != themeVer || prevComposeRows != rowCount) {
+            prevComposeWidth = width
+            prevComposeThemeVer = themeVer
+            prevComposeRows = rowCount
+            prevComposeLeft = arrayOfNulls(rowCount)
+            prevComposeRight = arrayOfNulls(rowCount)
+            prevComposeJoined = arrayOfNulls(rowCount)
+        }
+
+        val bannerMsg = statusBanner
+        val out = ArrayList<String>(heroLines.size + (if (bannerMsg != null) 1 else 0) + 2 + rowCount + 3)
+        out.addAll(heroLines)
+        if (bannerMsg != null) {
+            val styled = if (statusBannerIsError) InteractiveTheme.error(bannerMsg) else InteractiveTheme.success(bannerMsg)
+            out += truncateToWidth(styled, width)
+        }
+        out += cachedWideRuleLine
+
+        val prevL = prevComposeLeft
+        val prevR = prevComposeRight
+        val prevJ = prevComposeJoined
+        for (i in 0 until rowCount) {
+            val l = if (i < leftLines.size) leftLines[i] else emptyLeft
+            val r = if (i < rightLines.size) rightLines[i] else emptyRight
+            val joined = if (prevL[i] === l && prevR[i] === r && prevJ[i] != null) {
+                prevJ[i]!!
+            } else {
+                val built = l + sep + r
+                prevL[i] = l
+                prevR[i] = r
+                prevJ[i] = built
+                built
+            }
+            out += joined
+        }
+
+        // 3. Bottom Goal + Live Validation Gate + Global Hints (primitive-keyed cache when goal unfocused)
+        out += cachedWideRuleLine
+        if (focus != StudioFocus.GOAL) {
+            val gVal = goalBuf.value
+            val cachedBottom = cachedStaticBottomLines
+            if (cachedBottom != null &&
+                cachedBottomDraftRef === draft &&
+                cachedBottomWidth == width &&
+                cachedBottomThemeVer == themeVer &&
+                cachedBottomLocale == locale &&
+                cachedBottomGoal == gVal &&
+                cachedBottomValidation === cachedValidation
+            ) {
+                out.addAll(cachedBottom)
+            } else {
+                val built = listOf(
+                    renderGoalRow(width),
+                    renderValidationGateRow(width),
+                    renderGlobalFooterWide(width),
+                )
+                cachedBottomDraftRef = draft
+                cachedBottomWidth = width
+                cachedBottomThemeVer = themeVer
+                cachedBottomLocale = locale
+                cachedBottomGoal = gVal
+                cachedBottomValidation = cachedValidation
+                cachedStaticBottomLines = built
+                out.addAll(built)
+            }
+        } else {
+            out += renderGoalRow(width)
+            out += renderValidationGateRow(width)
+            out += renderGlobalFooterWide(width)
+        }
         return out
     }
 
@@ -952,58 +1383,136 @@ public class LoopStudioModal(
         return out
     }
 
-    private fun buildRolesPane(width: Int, totalRows: Int, includeFooter: Boolean): List<String> {
+    private fun buildRolesPaneCached(
+        width: Int,
+        totalRows: Int,
+        includeFooter: Boolean,
+        themeVer: Long,
+        locale: PikLocale,
+    ): List<String> {
+        val leftFocused = focus == StudioFocus.ROLES
+        if (!roleFilterEditing) {
+            val filterVal = roleFilterBuf.value
+            val cached = cachedLeftLines
+            if (cached != null &&
+                cachedLeftDraftRef === draft &&
+                cachedLeftFilter == filterVal &&
+                cachedLeftRoleId == selectedRoleId &&
+                cachedLeftFocused == leftFocused &&
+                cachedLeftWidth == width &&
+                cachedLeftRows == totalRows &&
+                cachedLeftIncludeFooter == includeFooter &&
+                cachedLeftThemeVer == themeVer &&
+                cachedLeftLocale == locale
+            ) {
+                return cached
+            }
+            val built = buildRolesPane(width, totalRows, includeFooter, themeVer, locale, padLines = true)
+            cachedLeftDraftRef = draft
+            cachedLeftFilter = filterVal
+            cachedLeftRoleId = selectedRoleId
+            cachedLeftFocused = leftFocused
+            cachedLeftWidth = width
+            cachedLeftRows = totalRows
+            cachedLeftIncludeFooter = includeFooter
+            cachedLeftThemeVer = themeVer
+            cachedLeftLocale = locale
+            cachedLeftLines = built
+            return built
+        }
+        return buildRolesPane(width, totalRows, includeFooter, themeVer, locale, padLines = true)
+    }
+
+    private fun buildRolesPane(
+        width: Int,
+        totalRows: Int,
+        includeFooter: Boolean,
+        themeVer: Long = uiRenderVersion(),
+        locale: PikLocale = PikI18n.locale,
+        padLines: Boolean = false,
+    ): List<String> {
         val out = ArrayList<String>(totalRows)
         val focused = focus == StudioFocus.ROLES
+        ensureRoleListCache()
         val usedIds = draft.usedRoleIds()
-        val roles = visibleRoles()
+        val driftedIds = draft.driftedRoleIds()
+        val roles = cachedVisibleRoles
+        val displayEntries = cachedRoleDisplayEntries
         val aiCount = draft.unsavedAiDraftRoles().size
 
-        // Header line
-        val headerLabel = if (focused) {
-            InteractiveTheme.accentBold("▸ 1. ROLES")
-        } else {
-            InteractiveTheme.secondary("  1. ROLES")
-        }
-        val countInfo = InteractiveTheme.muted(S.studioRolesHeader(usedIds.size, roles.size, aiCount))
-        out += truncateToWidth(headerLabel + countInfo, width)
+        fun fit(s: String): String = if (padLines) padExactWidth(s, width) else truncateToWidth(s, width)
 
-        // Filter row (no duplicate `/ /` prefix!)
-        val filterPrefix = if (roleFilterEditing) InteractiveTheme.accent("/ ") else InteractiveTheme.muted("/ ")
-        val filterText = if (roleFilterEditing) {
-            roleFilterBuf.renderViewport(
+        val filterVal = roleFilterBuf.value
+        if (cachedRoleLinesDraftRef !== draft ||
+            cachedRoleLinesFilter != filterVal ||
+            cachedRoleLinesWidth != width ||
+            cachedRoleLinesThemeVer != themeVer ||
+            cachedRoleLinesLocale != locale ||
+            cachedRoleLinesPad != padLines ||
+            cachedUnselectedRoleLines.size != displayEntries.size
+        ) {
+            cachedRoleLinesDraftRef = draft
+            cachedRoleLinesFilter = filterVal
+            cachedRoleLinesWidth = width
+            cachedRoleLinesThemeVer = themeVer
+            cachedRoleLinesLocale = locale
+            cachedRoleLinesPad = padLines
+            cachedUnselectedRoleLines = arrayOfNulls(displayEntries.size)
+            cachedSelectedRoleLinesFocused = arrayOfNulls(displayEntries.size)
+            cachedSelectedRoleLinesUnfocused = arrayOfNulls(displayEntries.size)
+            cachedRoleInspectorById.clear()
+            cachedRoleHeaderFocused = null
+            cachedRoleHeaderUnfocused = null
+            cachedRoleFilterIdleLine = null
+            cachedRoleFooterLine = null
+            cachedRoleEmptyRow = if (padLines) " ".repeat(width) else ""
+        }
+        val emptyRow = cachedRoleEmptyRow
+
+        // Header line (cached per focused state)
+        val headerLine = if (focused) {
+            cachedRoleHeaderFocused ?: fit(
+                InteractiveTheme.accentBold("▸ 1. ROLES") +
+                    InteractiveTheme.muted(S.studioRolesHeader(usedIds.size, roles.size, aiCount)),
+            ).also { cachedRoleHeaderFocused = it }
+        } else {
+            cachedRoleHeaderUnfocused ?: fit(
+                InteractiveTheme.secondary("  1. ROLES") +
+                    InteractiveTheme.muted(S.studioRolesHeader(usedIds.size, roles.size, aiCount)),
+            ).also { cachedRoleHeaderUnfocused = it }
+        }
+        out += headerLine
+
+        // Filter row (cached when not actively editing filter)
+        if (roleFilterEditing) {
+            val filterPrefix = InteractiveTheme.accent("/ ")
+            val filterText = roleFilterBuf.renderViewport(
                 maxWidth = (width - 3).coerceAtLeast(6),
                 placeholder = S.studioRoleFilterPlaceholder,
                 valueStyle = InteractiveTheme::primary,
                 placeholderStyle = InteractiveTheme::muted,
                 mutedStyle = InteractiveTheme::muted,
             )
-        } else if (roleFilterBuf.value.isNotEmpty()) {
-            InteractiveTheme.primary(truncateToWidth(roleFilterBuf.value, (width - 3).coerceAtLeast(6)))
+            out += InteractiveTheme.fillSurface(filterPrefix + filterText, width, InteractiveTheme.current.bgSurface1)
         } else {
-            InteractiveTheme.muted(truncateToWidth(S.studioRoleFilterPlaceholder, (width - 3).coerceAtLeast(6)))
+            val idleFilter = cachedRoleFilterIdleLine ?: run {
+                val filterPrefix = InteractiveTheme.muted("/ ")
+                val filterText = if (filterVal.isNotEmpty()) {
+                    InteractiveTheme.primary(truncateToWidth(filterVal, (width - 3).coerceAtLeast(6)))
+                } else {
+                    InteractiveTheme.muted(truncateToWidth(S.studioRoleFilterPlaceholder, (width - 3).coerceAtLeast(6)))
+                }
+                InteractiveTheme.fillSurface(filterPrefix + filterText, width, InteractiveTheme.current.bgSurface1)
+            }.also { cachedRoleFilterIdleLine = it }
+            out += idleFilter
         }
-        out += InteractiveTheme.fillSurface(filterPrefix + filterText, width, InteractiveTheme.current.bgSurface1)
 
         // Reserve space for Role Quick-Inspector (3 lines + 1 divider) and optional footer (1 line)
         val inspectorRows = 4
         val footerRows = if (includeFooter) 1 else 0
         val listRows = (totalRows - 2 - inspectorRows - footerRows).coerceAtLeast(3)
 
-        // Build display rows including a subtle divider between mapped Blueprint roles and unreferenced library roles
-        val filterActive = roleFilterBuf.value.isNotBlank()
-        val displayEntries = ArrayList<RoleEntry?>(roles.size + 1)
-        var insertedDivider = false
-        for (entry in roles) {
-            val isUsed = entry.spec.id in usedIds
-            if (!filterActive && !isUsed && !insertedDivider && displayEntries.isNotEmpty()) {
-                displayEntries += null // visual divider row
-                insertedDivider = true
-            }
-            displayEntries += entry
-        }
-
-        val selectedDisplayIdx = displayEntries.indexOfFirst { it?.spec?.id == selectedRoleId }.coerceAtLeast(0)
+        val selectedDisplayIdx = selectedRoleId?.let { cachedRoleDisplayIndexById[it] } ?: 0
         if (selectedDisplayIdx < roleScrollOffset) {
             roleScrollOffset = selectedDisplayIdx
         } else if (selectedDisplayIdx >= roleScrollOffset + listRows) {
@@ -1012,104 +1521,226 @@ public class LoopStudioModal(
         val maxScroll = (displayEntries.size - listRows).coerceAtLeast(0)
         roleScrollOffset = roleScrollOffset.coerceIn(0, maxScroll)
 
+        val selArray = if (focused) cachedSelectedRoleLinesFocused else cachedSelectedRoleLinesUnfocused
         for (i in 0 until listRows) {
-            val item = displayEntries.getOrNull(roleScrollOffset + i)
+            val idx = roleScrollOffset + i
+            if (idx >= displayEntries.size) {
+                out += emptyRow
+                continue
+            }
+            val item = displayEntries[idx]
             if (item == null) {
-                if (roleScrollOffset + i < displayEntries.size) {
-                    val divTitle = S.studioOtherRolesDivider
-                    out += InteractiveTheme.muted(truncateToWidth(divTitle, width))
+                val cachedDiv = cachedUnselectedRoleLines[idx]
+                if (cachedDiv != null) {
+                    out += cachedDiv
                 } else {
-                    out += ""
+                    val built = fit(InteractiveTheme.muted(S.studioOtherRolesDivider))
+                    cachedUnselectedRoleLines[idx] = built
+                    out += built
                 }
                 continue
             }
             val isSelected = item.spec.id == selectedRoleId
-            val isUsed = item.spec.id in usedIds
-            val mark = when {
-                isSelected && focused -> InteractiveTheme.accent("▸")
-                isUsed -> InteractiveTheme.success("•")
-                else -> " "
-            }
-            val perm = if (item.spec.readOnly) InteractiveTheme.toolBadge("RO") else InteractiveTheme.success("RW")
-            val srcBadge = when (item.source) {
-                RoleSource.AI_DRAFT -> InteractiveTheme.accentBold("AI")
-                RoleSource.PROJECT -> InteractiveTheme.toolBadge("P")
-                RoleSource.GLOBAL -> InteractiveTheme.secondary("G")
-                RoleSource.PLAN_INLINE -> InteractiveTheme.muted("L")
-                RoleSource.BUILT_IN -> InteractiveTheme.muted("B")
-            }
-            val idStyled = if (isSelected) InteractiveTheme.primary(AnsiColors.bold(item.spec.id)) else InteractiveTheme.primary(item.spec.id)
-            val descPreview = item.spec.description.takeIf { it.isNotBlank() }?.let { " " + InteractiveTheme.muted(it) }.orEmpty()
-            val rawLine = "$mark [$perm·$srcBadge] $idStyled$descPreview"
-            out += if (isSelected) {
-                InteractiveTheme.fillSurface(
-                    rawLine,
-                    width,
-                    if (focused) InteractiveTheme.current.bgSelected else InteractiveTheme.current.bgSurface1,
-                )
+            if (!isSelected) {
+                val cachedLine = cachedUnselectedRoleLines[idx]
+                if (cachedLine != null) {
+                    out += cachedLine
+                } else {
+                    val isUsed = item.spec.id in usedIds
+                    val mark = if (isUsed) InteractiveTheme.success("•") else " "
+                    val perm = if (item.spec.readOnly) InteractiveTheme.toolBadge("RO") else InteractiveTheme.success("RW")
+                    val srcBadge = when (item.source) {
+                        RoleSource.AI_DRAFT -> InteractiveTheme.accentBold("AI")
+                        RoleSource.PROJECT -> InteractiveTheme.toolBadge("P")
+                        RoleSource.GLOBAL -> InteractiveTheme.secondary("G")
+                        RoleSource.PLAN_INLINE -> InteractiveTheme.muted("L")
+                        RoleSource.BUILT_IN -> InteractiveTheme.muted("B")
+                    }
+                    val driftTag = if (item.spec.id in driftedIds) " " + InteractiveTheme.warning("[${S.studioRoleDriftedBadge}]") else ""
+                    val idStyled = InteractiveTheme.primary(item.spec.id)
+                    val descPreview = item.spec.description.takeIf { it.isNotBlank() }?.let { " " + InteractiveTheme.muted(it) }.orEmpty()
+                    val built = fit("$mark [$perm·$srcBadge] $idStyled$driftTag$descPreview")
+                    cachedUnselectedRoleLines[idx] = built
+                    out += built
+                }
             } else {
-                truncateToWidth(rawLine, width)
+                val cachedSel = selArray[idx]
+                if (cachedSel != null) {
+                    out += cachedSel
+                } else {
+                    val isUsed = item.spec.id in usedIds
+                    val mark = when {
+                        focused -> InteractiveTheme.accent("▸")
+                        isUsed -> InteractiveTheme.success("•")
+                        else -> " "
+                    }
+                    val perm = if (item.spec.readOnly) InteractiveTheme.toolBadge("RO") else InteractiveTheme.success("RW")
+                    val srcBadge = when (item.source) {
+                        RoleSource.AI_DRAFT -> InteractiveTheme.accentBold("AI")
+                        RoleSource.PROJECT -> InteractiveTheme.toolBadge("P")
+                        RoleSource.GLOBAL -> InteractiveTheme.secondary("G")
+                        RoleSource.PLAN_INLINE -> InteractiveTheme.muted("L")
+                        RoleSource.BUILT_IN -> InteractiveTheme.muted("B")
+                    }
+                    val driftTag = if (item.spec.id in driftedIds) " " + InteractiveTheme.warning("[${S.studioRoleDriftedBadge}]") else ""
+                    val idStyled = InteractiveTheme.primary(AnsiColors.bold(item.spec.id))
+                    val descPreview = item.spec.description.takeIf { it.isNotBlank() }?.let { " " + InteractiveTheme.muted(it) }.orEmpty()
+                    val rawLine = "$mark [$perm·$srcBadge] $idStyled$driftTag$descPreview"
+                    val built = InteractiveTheme.fillSurface(
+                        rawLine,
+                        width,
+                        if (focused) InteractiveTheme.current.bgSelected else InteractiveTheme.current.bgSurface1,
+                    )
+                    selArray[idx] = built
+                    out += built
+                }
             }
         }
 
-        // Role Quick-Inspector card (shows selected Role's model, tools, and systemPrompt preview live!)
-        out += InteractiveTheme.borderSubtle("─".repeat(width))
+        // Role Quick-Inspector card (cached per roleId)
+        if (cachedLeftRuleWidth != width || cachedLeftRuleThemeVer != themeVer) {
+            cachedLeftRuleLine = InteractiveTheme.borderSubtle("─".repeat(width))
+            cachedLeftRuleWidth = width
+            cachedLeftRuleThemeVer = themeVer
+        }
+        out += cachedLeftRuleLine
         val activeEntry = selectedRoleId?.let { draft.roles[it] } ?: roles.firstOrNull()
         if (activeEntry != null) {
-            val s = activeEntry.spec
-            val model = s.modelSpec ?: S.defaultTag
-            val think = s.thinkingLevel?.name?.lowercase() ?: S.defaultTag
-            val perm = s.cliPermission?.let(LoopRoleStore::cliPermissionWireName) ?: S.defaultTag
-            out += truncateToWidth(
-                InteractiveTheme.accentBold("@${s.id}") + InteractiveTheme.muted(" · $model · think:$think"),
-                width,
-            )
-            val toolsStr = when {
-                s.noTools -> "noTools"
-                s.toolNames != null -> s.toolNames.joinToString(",")
-                s.readOnly -> "read,grep,find,ls"
-                else -> S.studioRoleAllTools
+            val insp = cachedRoleInspectorById.getOrPut(activeEntry.spec.id) {
+                val s = activeEntry.spec
+                val model = s.modelSpec ?: S.defaultTag
+                val think = s.thinkingLevel?.name?.lowercase() ?: S.defaultTag
+                val perm = s.cliPermission?.let(LoopRoleStore::cliPermissionWireName) ?: S.defaultTag
+                val l1 = fit(
+                    InteractiveTheme.accentBold("@${s.id}") + InteractiveTheme.muted(" · $model · think:$think"),
+                )
+                val toolsStr = when {
+                    s.noTools -> "noTools"
+                    s.toolNames != null -> s.toolNames.joinToString(",")
+                    s.readOnly -> "read,grep,find,ls"
+                    else -> S.studioRoleAllTools
+                }
+                val l2 = fit(
+                    InteractiveTheme.secondary(S.studioRoleToolsLabel) + InteractiveTheme.muted("$toolsStr · perm:$perm"),
+                )
+                val rawRolePrompt = (s.systemPrompt?.trim()?.takeIf { it.isNotEmpty() } ?: s.description)
+                    .replace("\r", "")
+                    .replace("\n", " ")
+                    .trim()
+                val rolePromptStyled = if (rawRolePrompt.isEmpty()) {
+                    InteractiveTheme.muted(S.studioRolePromptEmpty)
+                } else {
+                    InteractiveTheme.primary(rawRolePrompt)
+                }
+                val l3 = fit(
+                    InteractiveTheme.secondary(S.studioRoleSystemPromptLabel) + rolePromptStyled,
+                )
+                arrayOf(l1, l2, l3)
             }
-            out += truncateToWidth(
-                InteractiveTheme.secondary(S.studioRoleToolsLabel) + InteractiveTheme.muted("$toolsStr · perm:$perm"),
-                width,
-            )
-            val promptOneLine = (s.systemPrompt?.trim()?.takeIf { it.isNotEmpty() } ?: s.description)
-                .replace("\r", "")
-                .replace("\n", " ")
-                .ifBlank { S.studioRolePromptEmpty }
-            out += truncateToWidth(
-                InteractiveTheme.secondary("Prompt: ") + InteractiveTheme.primary(promptOneLine),
-                width,
-            )
+            out += insp[0]
+            out += insp[1]
+            out += insp[2]
         } else {
-            out += InteractiveTheme.muted(S.studioRoleNoMatch)
-            out += ""
-            out += ""
+            out += fit(InteractiveTheme.muted(S.studioRoleNoMatch))
+            out += emptyRow
+            out += emptyRow
         }
 
         if (includeFooter) {
-            out += InteractiveTheme.muted(truncateToWidth(S.studioRolesFooter(aiCount), width))
+            val footer = cachedRoleFooterLine
+                ?: fit(InteractiveTheme.muted(S.studioRolesFooter(aiCount))).also { cachedRoleFooterLine = it }
+            out += footer
         }
         return out
     }
 
-    private fun buildStepsPane(width: Int, totalRows: Int, includeFooter: Boolean): List<String> {
+    private fun buildStepsPaneCached(
+        width: Int,
+        totalRows: Int,
+        includeFooter: Boolean,
+        themeVer: Long,
+        locale: PikLocale,
+    ): List<String> {
+        val rightFocused = focus == StudioFocus.STEPS
+        val cached = cachedRightLines
+        if (cached != null &&
+            cachedRightDraftRef === draft &&
+            cachedRightAstPath == selectedAstPath &&
+            cachedRightFocused == rightFocused &&
+            cachedRightWidth == width &&
+            cachedRightRows == totalRows &&
+            cachedRightIncludeFooter == includeFooter &&
+            cachedRightThemeVer == themeVer &&
+            cachedRightLocale == locale
+        ) {
+            return cached
+        }
+        val built = buildStepsPane(width, totalRows, includeFooter, themeVer, locale, padLines = true)
+        cachedRightDraftRef = draft
+        cachedRightAstPath = selectedAstPath
+        cachedRightFocused = rightFocused
+        cachedRightWidth = width
+        cachedRightRows = totalRows
+        cachedRightIncludeFooter = includeFooter
+        cachedRightThemeVer = themeVer
+        cachedRightLocale = locale
+        cachedRightLines = built
+        return built
+    }
+
+    private fun buildStepsPane(
+        width: Int,
+        totalRows: Int,
+        includeFooter: Boolean,
+        themeVer: Long = uiRenderVersion(),
+        locale: PikLocale = PikI18n.locale,
+        padLines: Boolean = false,
+    ): List<String> {
         val out = ArrayList<String>(totalRows)
         val focused = focus == StudioFocus.STEPS
-        val headerLabel = if (focused) {
-            InteractiveTheme.accentBold("▸ 2. STEPS")
-        } else {
-            InteractiveTheme.secondary("  2. STEPS")
+        fun fit(s: String): String = if (padLines) padExactWidth(s, width) else truncateToWidth(s, width)
+
+        if (cachedAstLinesDraftRef !== draft ||
+            cachedAstLinesWidth != width ||
+            cachedAstLinesThemeVer != themeVer ||
+            cachedAstLinesLocale != locale ||
+            cachedAstLinesPad != padLines ||
+            cachedUnselectedAstLines.size != cachedFlatRows.size
+        ) {
+            cachedAstLinesDraftRef = draft
+            cachedAstLinesWidth = width
+            cachedAstLinesThemeVer = themeVer
+            cachedAstLinesLocale = locale
+            cachedAstLinesPad = padLines
+            cachedUnselectedAstLines = arrayOfNulls(cachedFlatRows.size)
+            cachedSelectedAstLinesFocused = arrayOfNulls(cachedFlatRows.size)
+            cachedSelectedAstLinesUnfocused = arrayOfNulls(cachedFlatRows.size)
+            cachedAstInspectorByIdx = arrayOfNulls(cachedFlatRows.size)
+            cachedAstHeaderFocused = null
+            cachedAstHeaderUnfocused = null
+            cachedAstFooterLine = null
+            cachedAstEmptyRow = if (padLines) " ".repeat(width) else ""
         }
-        val meta = InteractiveTheme.muted(S.studioStepsHeader(displayPlanName(), draft.stepCount()))
-        out += truncateToWidth(headerLabel + meta, width)
+        val emptyRow = cachedAstEmptyRow
+
+        val headerLine = if (focused) {
+            cachedAstHeaderFocused ?: fit(
+                InteractiveTheme.accentBold("▸ 2. STEPS") +
+                    InteractiveTheme.muted(S.studioStepsHeader(displayPlanName(), draft.stepCount())),
+            ).also { cachedAstHeaderFocused = it }
+        } else {
+            cachedAstHeaderUnfocused ?: fit(
+                InteractiveTheme.secondary("  2. STEPS") +
+                    InteractiveTheme.muted(S.studioStepsHeader(displayPlanName(), draft.stepCount())),
+            ).also { cachedAstHeaderUnfocused = it }
+        }
+        out += headerLine
 
         val inspectorRows = 3
         val footerRows = if (includeFooter) 1 else 0
         val listRows = (totalRows - 1 - inspectorRows - footerRows).coerceAtLeast(3)
 
-        val selectedIdx = cachedFlatRows.indexOfFirst { it.path == selectedAstPath }.coerceAtLeast(0)
+        val selectedIdx = cachedAstIndexByPath[selectedAstPath] ?: 0
         if (selectedIdx < astScrollOffset) {
             astScrollOffset = selectedIdx
         } else if (selectedIdx >= astScrollOffset + listRows) {
@@ -1118,47 +1749,80 @@ public class LoopStudioModal(
         val maxScroll = (cachedFlatRows.size - listRows).coerceAtLeast(0)
         astScrollOffset = astScrollOffset.coerceIn(0, maxScroll)
 
+        val selArray = if (focused) cachedSelectedAstLinesFocused else cachedSelectedAstLinesUnfocused
         for (i in 0 until listRows) {
-            val row = cachedFlatRows.getOrNull(astScrollOffset + i)
-            if (row == null) {
-                out += ""
+            val idx = astScrollOffset + i
+            if (idx >= cachedFlatRows.size) {
+                out += emptyRow
                 continue
             }
-            val isSelected = row.path == selectedAstPath
-            val ptr = if (isSelected && focused) InteractiveTheme.accent("▸") else if (isSelected) InteractiveTheme.secondary("•") else " "
-            val indent = "  ".repeat(row.depth.coerceAtMost(5))
-            val formattedNode = formatAstRowSummary(row)
-            val errTag = when {
-                row.errorCount > 0 -> " " + InteractiveTheme.error("✖${row.errorCount}")
-                row.warningCount > 0 -> " " + InteractiveTheme.warning("⚠${row.warningCount}")
-                else -> ""
-            }
-            val line = "$ptr$indent${row.prefixLabel}$formattedNode$errTag"
-            out += if (isSelected) {
-                InteractiveTheme.fillSurface(
-                    line,
-                    width,
-                    if (focused) InteractiveTheme.current.bgSelected else InteractiveTheme.current.bgSurface1,
-                )
+            val row = cachedFlatRows[idx]
+            val isSelected = idx == selectedIdx
+            if (!isSelected) {
+                val cachedLine = cachedUnselectedAstLines[idx]
+                if (cachedLine != null) {
+                    out += cachedLine
+                } else {
+                    val indent = "  ".repeat(row.depth.coerceAtMost(5))
+                    val formattedNode = formatAstRowSummary(row)
+                    val errTag = when {
+                        row.errorCount > 0 -> " " + InteractiveTheme.error("✖${row.errorCount}")
+                        row.warningCount > 0 -> " " + InteractiveTheme.warning("⚠${row.warningCount}")
+                        else -> ""
+                    }
+                    val built = fit(" $indent${row.prefixLabel}$formattedNode$errTag")
+                    cachedUnselectedAstLines[idx] = built
+                    out += built
+                }
             } else {
-                truncateToWidth(line, width)
+                val cachedSel = selArray[idx]
+                if (cachedSel != null) {
+                    out += cachedSel
+                } else {
+                    val ptr = if (focused) InteractiveTheme.accent("▸") else InteractiveTheme.secondary("•")
+                    val indent = "  ".repeat(row.depth.coerceAtMost(5))
+                    val formattedNode = formatAstRowSummary(row)
+                    val errTag = when {
+                        row.errorCount > 0 -> " " + InteractiveTheme.error("✖${row.errorCount}")
+                        row.warningCount > 0 -> " " + InteractiveTheme.warning("⚠${row.warningCount}")
+                        else -> ""
+                    }
+                    val line = "$ptr$indent${row.prefixLabel}$formattedNode$errTag"
+                    val built = InteractiveTheme.fillSurface(
+                        line,
+                        width,
+                        if (focused) InteractiveTheme.current.bgSelected else InteractiveTheme.current.bgSurface1,
+                    )
+                    selArray[idx] = built
+                    out += built
+                }
             }
         }
 
-        // Selected AST Node Quick-Inspector
-        out += InteractiveTheme.borderSubtle("─".repeat(width))
-        val selectedRow = cachedFlatRows.firstOrNull { it.path == selectedAstPath }
+        // Selected AST Node Quick-Inspector (cached per AST row index)
+        if (cachedRightRuleWidth != width || cachedRightRuleThemeVer != themeVer) {
+            cachedRightRuleLine = InteractiveTheme.borderSubtle("─".repeat(width))
+            cachedRightRuleWidth = width
+            cachedRightRuleThemeVer = themeVer
+        }
+        out += cachedRightRuleLine
+        val selectedRow = cachedFlatRows.getOrNull(selectedIdx)
         if (selectedRow != null) {
-            val (line1, line2) = describeSelectedNode(selectedRow)
-            out += truncateToWidth(line1, width)
-            out += truncateToWidth(line2, width)
+            val insp = cachedAstInspectorByIdx[selectedIdx] ?: run {
+                val (line1, line2) = describeSelectedNode(selectedRow)
+                arrayOf(fit(line1), fit(line2))
+            }.also { cachedAstInspectorByIdx[selectedIdx] = it }
+            out += insp[0]
+            out += insp[1]
         } else {
-            out += ""
-            out += ""
+            out += emptyRow
+            out += emptyRow
         }
 
         if (includeFooter) {
-            out += InteractiveTheme.muted(truncateToWidth(S.studioStepsFooter, width))
+            val footer = cachedAstFooterLine
+                ?: fit(InteractiveTheme.muted(S.studioStepsFooter)).also { cachedAstFooterLine = it }
+            out += footer
         }
         return out
     }
@@ -1208,8 +1872,7 @@ public class LoopStudioModal(
     }
 
     private fun describeSelectedNode(row: FlatAstRow): Pair<String, String> {
-        val nodeIssues = cachedValidation.issues.filter { it.path.startsWith(row.validatorPath) }
-        val firstErr = nodeIssues.firstOrNull()
+        val firstErr = cachedFirstIssueByNodePath[row.validatorPath]
         return when (val n = row.node) {
             is LoopNode.Step -> {
                 val slots = buildList {
@@ -1223,8 +1886,13 @@ public class LoopStudioModal(
                 val l2 = if (firstErr != null) {
                     InteractiveTheme.error("✖ ${firstErr.message}")
                 } else {
-                    val p = n.promptTemplate.replace("\n", " ").ifBlank { S.defaultTag }
-                    InteractiveTheme.secondary("Prompt: ") + InteractiveTheme.primary(p)
+                    val rawStepTask = n.promptTemplate.replace("\r", "").replace("\n", " ").trim()
+                    val stepTaskStyled = if (rawStepTask.isEmpty()) {
+                        InteractiveTheme.muted(S.studioStepTaskInheritHint)
+                    } else {
+                        InteractiveTheme.primary(rawStepTask)
+                    }
+                    InteractiveTheme.secondary(S.studioStepTaskLabel) + stepTaskStyled
                 }
                 l1 to l2
             }

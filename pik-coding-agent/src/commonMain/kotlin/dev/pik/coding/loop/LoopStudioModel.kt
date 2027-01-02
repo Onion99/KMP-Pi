@@ -71,11 +71,9 @@ public data class LoopStudioDraft(
     val dirty: Boolean = false,
     val lastAiDraftPrompt: String? = null,
     val templateSpec: String? = null,
+    val diskRoles: Map<String, RoleEntry> = emptyMap(),
 ) {
-    /**
-     * Returns all role IDs referenced by [LoopNode.Step] nodes in deterministic DFS blueprint order.
-     */
-    public fun usedRoleIds(): Set<String> {
+    private val cachedUsedRoleIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val out = LinkedHashSet<String>()
         fun walk(node: LoopNode) {
             when (node) {
@@ -90,19 +88,10 @@ public data class LoopStudioDraft(
             }
         }
         walk(root)
-        return out
+        out
     }
 
-    /**
-     * Returns roles ordered for the Left Pane:
-     * 1. Roles actively mapped in the current Blueprint (in Blueprint DFS execution order)
-     * 2. Unreferenced AI_DRAFT / PROJECT / GLOBAL / PLAN_INLINE roles
-     * 3. Remaining BUILT_IN roles
-     *
-     * This ensures that after "一句话起草" generates domain-specific roles (e.g. Godot studio roles),
-     * all mapped roles appear immediately at the top of the Role library.
-     */
-    public fun orderedRolesForDisplay(): List<RoleEntry> {
+    private val cachedOrderedRoles: List<RoleEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val used = usedRoleIds()
         val seen = HashSet<String>(roles.size)
         val out = ArrayList<RoleEntry>(roles.size)
@@ -125,13 +114,14 @@ public data class LoopStudioDraft(
             .filter { it.spec.id !in seen }
             .sortedWith(compareBy<RoleEntry> { sourcePriority(it.source) }.thenBy { it.spec.id.lowercase() })
         out.addAll(remaining)
-        return out
+        out
     }
 
-    public fun unsavedAiDraftRoles(): List<RoleEntry> =
+    private val cachedUnsavedAiRoles: List<RoleEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         orderedRolesForDisplay().filter { it.source == RoleSource.AI_DRAFT }
+    }
 
-    public fun stepCount(): Int {
+    private val cachedStepCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
         var count = 0
         fun walk(node: LoopNode) {
             when (node) {
@@ -146,8 +136,42 @@ public data class LoopStudioDraft(
             }
         }
         walk(root)
-        return count
+        count
     }
+
+    private val cachedDriftedRoleIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (diskRoles.isEmpty()) return@lazy emptySet()
+        val out = LinkedHashSet<String>()
+        for ((rid, diskEntry) in diskRoles) {
+            val current = roles[rid] ?: continue
+            if (hasRoleSpecDrift(current.spec, diskEntry.spec)) {
+                out += rid
+            }
+        }
+        out
+    }
+
+    /**
+     * Returns all role IDs referenced by [LoopNode.Step] nodes in deterministic DFS blueprint order.
+     */
+    public fun usedRoleIds(): Set<String> = cachedUsedRoleIds
+
+    /**
+     * Returns roles ordered for the Left Pane:
+     * 1. Roles actively mapped in the current Blueprint (in Blueprint DFS execution order)
+     * 2. Unreferenced AI_DRAFT / PROJECT / GLOBAL / PLAN_INLINE roles
+     * 3. Remaining BUILT_IN roles
+     *
+     * This ensures that after "一句话起草" generates domain-specific roles (e.g. Godot studio roles),
+     * all mapped roles appear immediately at the top of the Role library.
+     */
+    public fun orderedRolesForDisplay(): List<RoleEntry> = cachedOrderedRoles
+
+    public fun unsavedAiDraftRoles(): List<RoleEntry> = cachedUnsavedAiRoles
+
+    public fun driftedRoleIds(): Set<String> = cachedDriftedRoleIds
+
+    public fun stepCount(): Int = cachedStepCount
 
     public fun allNodeIds(): Set<String> {
         val ids = HashSet<String>()
@@ -271,33 +295,92 @@ public data class LoopStudioDraft(
                 }
             }
         }
-        val nextRoot = rewrite(root, 0)
+        val previousNode = nodeAt(path)
+        var nextRoot = rewrite(root, 0)
+        // Cascade-rename step IDs, writeSlot keys, and publishToMailbox channels across the AST
+        if (previousNode is LoopNode.Step && replacement is LoopNode.Step) {
+            if (previousNode.id != replacement.id) {
+                nextRoot = rewriteStepIdReferences(nextRoot, mapOf(previousNode.id to replacement.id))
+            }
+            val oldSlot = previousNode.writeSlot?.trim()?.takeIf { it.isNotEmpty() }
+            val newSlot = replacement.writeSlot?.trim()?.takeIf { it.isNotEmpty() }
+            if (oldSlot != null && oldSlot != newSlot) {
+                val stillProduced = collectProducedSlots(nextRoot, initialBlackboard.keys)
+                if (oldSlot !in stillProduced) {
+                    nextRoot = rewriteOrPruneReadSlots(nextRoot, oldSlot = oldSlot, newSlot = newSlot)
+                }
+            }
+            val oldCh = previousNode.publishToMailbox?.trim()?.takeIf { it.isNotEmpty() }
+            val newCh = replacement.publishToMailbox?.trim()?.takeIf { it.isNotEmpty() }
+            if (oldCh != null && oldCh != newCh) {
+                val stillProducedCh = collectProducedOrClosedMailboxes(nextRoot)
+                if (oldCh !in stillProducedCh) {
+                    nextRoot = rewriteOrPruneMailboxChannel(nextRoot, oldChannel = oldCh, newChannel = newCh)
+                }
+            }
+        }
         return copy(root = nextRoot, dirty = true)
     }
 
     public fun upsertRole(entry: RoleEntry): LoopStudioDraft {
         val cleanId = entry.spec.id.trim()
         require(cleanId.isNotEmpty()) { "Role id cannot be blank" }
+        val normalized = entry.copy(spec = entry.spec.copy(id = cleanId))
         val updated = LinkedHashMap(roles)
-        updated[cleanId] = entry.copy(spec = entry.spec.copy(id = cleanId))
-        return copy(roles = updated, dirty = true)
+        updated[cleanId] = normalized
+        val nextDiskRoles = if (normalized.source == RoleSource.GLOBAL || normalized.source == RoleSource.PROJECT) {
+            LinkedHashMap(diskRoles).apply { put(cleanId, normalized) }
+        } else {
+            diskRoles
+        }
+        return copy(roles = updated, diskRoles = nextDiskRoles, dirty = true)
     }
 
     public fun markRolesPersisted(roleIds: Collection<String>, source: RoleSource, pathsById: Map<String, String>): LoopStudioDraft {
         val idSet = roleIds.toSet()
         val updated = LinkedHashMap(roles)
+        val nextDisk = LinkedHashMap(diskRoles)
         for (rid in idSet) {
             val cur = updated[rid] ?: continue
-            updated[rid] = cur.copy(source = source, sourcePath = pathsById[rid] ?: cur.sourcePath)
+            val persisted = cur.copy(source = source, sourcePath = pathsById[rid] ?: cur.sourcePath)
+            updated[rid] = persisted
+            if (source == RoleSource.GLOBAL || source == RoleSource.PROJECT) {
+                nextDisk[rid] = persisted
+            }
         }
-        return copy(roles = updated)
+        return copy(roles = updated, diskRoles = nextDisk)
+    }
+
+    public fun syncRoleFromDisk(roleId: String): LoopStudioDraft {
+        val diskEntry = diskRoles[roleId] ?: return this
+        val cur = roles[roleId]
+        if (cur != null && !hasRoleSpecDrift(cur.spec, diskEntry.spec) && cur.source == diskEntry.source) {
+            return this
+        }
+        val updated = LinkedHashMap(roles)
+        updated[roleId] = diskEntry
+        return copy(roles = updated, dirty = true)
+    }
+
+    public fun syncAllDriftedRolesFromDisk(): Pair<LoopStudioDraft, Int> {
+        val drifted = driftedRoleIds()
+        if (drifted.isEmpty()) return this to 0
+        val updated = LinkedHashMap(roles)
+        var count = 0
+        for (rid in drifted) {
+            val diskEntry = diskRoles[rid] ?: continue
+            updated[rid] = diskEntry
+            count++
+        }
+        return copy(roles = updated, dirty = true) to count
     }
 
     public fun removeRole(roleId: String): LoopStudioDraft {
         if (roleId !in roles) return this
         val updated = LinkedHashMap(roles)
         updated.remove(roleId)
-        return copy(roles = updated, dirty = true)
+        val nextDisk = if (roleId in diskRoles) LinkedHashMap(diskRoles).apply { remove(roleId) } else diskRoles
+        return copy(roles = updated, diskRoles = nextDisk, dirty = true)
     }
 
     /**
@@ -513,6 +596,19 @@ public data class LoopStudioDraft(
     }
 
     public fun deleteNodeAt(path: AstPath): Pair<LoopStudioDraft, AstPath> {
+        val (draftAfterDelete, nextSelection) = deleteNodeAtRaw(path)
+        if (draftAfterDelete === this) return this to path
+        val validStepIds = collectAllStepIds(draftAfterDelete.root)
+        val (refCleanedRoot, _) = pruneDanglingAndOutOfScopeStepReferences(draftAfterDelete.root, validStepIds)
+        val producedSlots = collectProducedSlots(refCleanedRoot, draftAfterDelete.initialBlackboard.keys)
+        val (slotCleanedRoot, _) = pruneOrphanReadSlots(refCleanedRoot, producedSlots)
+        val producedChannels = collectProducedOrClosedMailboxes(slotCleanedRoot)
+        val (finalRoot, _) = pruneOrphanConsumeMailboxes(slotCleanedRoot, producedChannels)
+        val finalDraft = if (finalRoot === draftAfterDelete.root) draftAfterDelete else draftAfterDelete.copy(root = finalRoot, dirty = true)
+        return finalDraft to nextSelection
+    }
+
+    private fun deleteNodeAtRaw(path: AstPath): Pair<LoopStudioDraft, AstPath> {
         val target = nodeAt(path) ?: return this to path
         if (path.segments.isEmpty()) {
             return when (target) {
@@ -532,7 +628,7 @@ public data class LoopStudioDraft(
             is AstSegment.SequenceChild -> {
                 val seq = nodeAt(parentPath) as? LoopNode.Sequence ?: return this to path
                 if (seq.steps.size <= 1) {
-                    deleteNodeAt(parentPath)
+                    deleteNodeAtRaw(parentPath)
                 } else {
                     val remaining = seq.steps.toMutableList().apply { removeAt(lastSeg.index) }
                     val nextNode = if (remaining.size == 1) remaining[0] else seq.copy(steps = remaining)
@@ -590,7 +686,56 @@ public data class LoopStudioDraft(
 
     public fun rebindStepRole(stepPath: AstPath, newRoleId: String): LoopStudioDraft {
         val step = nodeAt(stepPath) as? LoopNode.Step ?: return this
-        return replaceNodeAt(stepPath, step.copy(roleId = newRoleId))
+        val oldRoleId = step.roleId
+        val oldPrompt = step.promptTemplate.trim()
+        val oldRoleSys = roles[oldRoleId]?.spec?.systemPrompt?.trim().orEmpty()
+        val newRoleSys = roles[newRoleId]?.spec?.systemPrompt?.trim().orEmpty()
+        val shouldClearLegacyPrompt = oldRoleId != newRoleId && oldPrompt.isNotEmpty() && (
+            oldPrompt == oldRoleSys ||
+                (newRoleSys.isNotEmpty() && oldPrompt == newRoleSys) ||
+                oldPrompt == S.loopDefaultReadOnlyStepPrompt(oldRoleId) ||
+                oldPrompt == S.loopDefaultWriterStepPrompt(oldRoleId) ||
+                oldPrompt.startsWith("作为 @$oldRoleId ") ||
+                oldPrompt.startsWith("Review current state read-only as @$oldRoleId") ||
+                oldPrompt.startsWith("Execute this step as @$oldRoleId")
+            )
+        val nextStep = if (shouldClearLegacyPrompt) {
+            step.copy(roleId = newRoleId, promptTemplate = "")
+        } else {
+            step.copy(roleId = newRoleId)
+        }
+        return replaceNodeAt(stepPath, nextStep)
+    }
+
+    /**
+     * One-key reversible auto-fixer for strict Axis 1 semantic blueprint errors:
+     * 1. Clears dangling or out-of-scope `stopWhen.fromStepId` and dangling `BranchSelector.stepId` references.
+     * 2. Prunes orphan `readSlots` absent from `initialBlackboard`, `writeSlot`, and `emitOnExitSlot`.
+     * 3. Clears orphan `consumeMailbox` channels with no declared producer or close-on-exit.
+     * 4. Deduplicates steps whose `promptTemplate` exact-equals their bound role's `systemPrompt`.
+     * 5. Optionally syncs drifted disk role cards (`~/.pik/agent/agents` / `.pik/agents`).
+     */
+    public fun autoFixSemanticIssues(syncDriftedRoles: Boolean = true): Pair<LoopStudioDraft, Int> {
+        var totalFixes = 0
+        var nextDraft = this
+        if (syncDriftedRoles) {
+            val (synced, syncCount) = nextDraft.syncAllDriftedRolesFromDisk()
+            nextDraft = synced
+            totalFixes += syncCount
+        }
+        val validStepIds = collectAllStepIds(nextDraft.root)
+        val (prunedRefsRoot, refFixes) = pruneDanglingAndOutOfScopeStepReferences(nextDraft.root, validStepIds)
+        totalFixes += refFixes
+        val producedSlots = collectProducedSlots(prunedRefsRoot, nextDraft.initialBlackboard.keys)
+        val (prunedSlotsRoot, slotFixes) = pruneOrphanReadSlots(prunedRefsRoot, producedSlots)
+        totalFixes += slotFixes
+        val producedChannels = collectProducedOrClosedMailboxes(prunedSlotsRoot)
+        val (prunedMailRoot, mailFixes) = pruneOrphanConsumeMailboxes(prunedSlotsRoot, producedChannels)
+        totalFixes += mailFixes
+        val (dedupRoot, dupFixes) = deduplicateRolePromptSteps(prunedMailRoot, nextDraft.roles)
+        totalFixes += dupFixes
+        if (totalFixes == 0) return this to 0
+        return nextDraft.copy(root = dedupRoot, dirty = true) to totalFixes
     }
 
     /**
@@ -609,7 +754,7 @@ public data class LoopStudioDraft(
             val isAiCrafted = rid in aiGeneratedRoleIds || existing == null || existing.source == RoleSource.BUILT_IN
             val nextSource = when {
                 isAiCrafted -> RoleSource.AI_DRAFT
-                else -> existing!!.source
+                else -> existing.source
             }
             mergedRoles[rid] = RoleEntry(
                 spec = spec.copy(id = rid),
@@ -713,8 +858,12 @@ public data class LoopStudioDraft(
             preferDiscoveredCustomRoles: Boolean = false,
         ): LoopStudioDraft {
             val map = LinkedHashMap<String, RoleEntry>()
+            val diskRoleSnapshot = LinkedHashMap<String, RoleEntry>()
             for (r in discoveredRoles) {
                 map[r.spec.id] = r
+                if (r.source == RoleSource.PROJECT || r.source == RoleSource.GLOBAL) {
+                    diskRoleSnapshot[r.spec.id] = r
+                }
             }
             for ((k, rawSpec) in plan.roles) {
                 val id = rawSpec.id.trim().ifEmpty { k.trim() }
@@ -772,6 +921,7 @@ public data class LoopStudioDraft(
                 fromProjectConfig = fromProjectConfig,
                 dirty = false,
                 templateSpec = templateSpec?.trim()?.takeIf { it.isNotEmpty() },
+                diskRoles = diskRoleSnapshot,
             )
         }
 
@@ -890,15 +1040,27 @@ public data class LoopStudioDraft(
             return cleaned.takeIf { it.isNotEmpty() && LoopRoleStore.isValidSafeId(it) } ?: fallback
         }
 
-        public fun defaultPromptForRole(roleId: String, spec: RoleSpec?): String = when {
-            spec?.readOnly == true -> S.loopDefaultReadOnlyStepPrompt(roleId)
-            else -> S.loopDefaultWriterStepPrompt(roleId)
-        }
+        /**
+         * Newly inserted blueprint steps leave `promptTemplate` blank by default so they cleanly
+         * inherit the bound role's `systemPrompt` and `<loop_goal>` instead of injecting generic
+         * reviewer/writer boilerplate that can conflict with the role's actual duties.
+         */
+        public fun defaultPromptForRole(roleId: String, spec: RoleSpec?): String = ""
 
         private fun extractNodeValidatorPath(issuePath: String): String {
             if (!issuePath.startsWith("root")) return issuePath
+            var current = issuePath
+            // Strip nested stopWhen subpaths like `.stopWhen.conditions[0].verdict`
+            val stopWhenIdx = current.indexOf(".stopWhen")
+            if (stopWhenIdx > 0) {
+                current = current.substring(0, stopWhenIdx)
+            }
             val suffixes = listOf(
                 ".roleId",
+                ".promptTemplate",
+                ".readSlots",
+                ".consumeMailbox",
+                ".selector",
                 ".verifier",
                 ".steps",
                 ".branches",
@@ -908,7 +1070,6 @@ public data class LoopStudioDraft(
                 ".workspace",
                 ".trackId",
             )
-            var current = issuePath
             for (s in suffixes) {
                 if (current.endsWith(s)) {
                     current = current.removeSuffix(s)
@@ -916,6 +1077,495 @@ public data class LoopStudioDraft(
                 }
             }
             return current
+        }
+
+        internal fun hasRoleSpecDrift(planSpec: RoleSpec, diskSpec: RoleSpec): Boolean {
+            return planSpec.description.trim() != diskSpec.description.trim() ||
+                planSpec.systemPrompt?.trim().orEmpty() != diskSpec.systemPrompt?.trim().orEmpty() ||
+                planSpec.appendSystemPrompt != diskSpec.appendSystemPrompt ||
+                planSpec.modelSpec?.trim().orEmpty() != diskSpec.modelSpec?.trim().orEmpty() ||
+                planSpec.thinkingLevel != diskSpec.thinkingLevel ||
+                planSpec.toolNames != diskSpec.toolNames ||
+                planSpec.noTools != diskSpec.noTools ||
+                planSpec.enableMcp != diskSpec.enableMcp ||
+                planSpec.cliPermission != diskSpec.cliPermission ||
+                planSpec.readOnly != diskSpec.readOnly
+        }
+
+        internal fun collectAllStepIds(root: LoopNode): Set<String> {
+            val ids = HashSet<String>()
+            fun walk(node: LoopNode) {
+                when (node) {
+                    is LoopNode.Step -> ids += node.id
+                    is LoopNode.Sequence -> node.steps.forEach(::walk)
+                    is LoopNode.Repeat -> walk(node.body)
+                    is LoopNode.Parallel -> node.branches.forEach { walk(it.node) }
+                    is LoopNode.Branch -> {
+                        node.cases.values.forEach(::walk)
+                        node.otherwise?.let(::walk)
+                    }
+                }
+            }
+            walk(root)
+            return ids
+        }
+
+        private fun rewriteStopConditionRefs(
+            cond: StopCondition,
+            renameMap: Map<String, String>?,
+            validStepIds: Set<String>?,
+            counter: IntArray,
+        ): StopCondition = when (cond) {
+            is StopCondition.VerdictEquals -> {
+                val cur = cond.fromStepId?.trim()?.takeIf { it.isNotEmpty() }
+                val next = when {
+                    cur == null -> cond.fromStepId
+                    renameMap != null && cur in renameMap -> {
+                        counter[0]++
+                        renameMap.getValue(cur)
+                    }
+                    validStepIds != null && cur !in validStepIds -> {
+                        counter[0]++
+                        null
+                    }
+                    else -> cond.fromStepId
+                }
+                if (next == cond.fromStepId) cond else cond.copy(fromStepId = next)
+            }
+            is StopCondition.VerdictIn -> {
+                val cur = cond.fromStepId?.trim()?.takeIf { it.isNotEmpty() }
+                val next = when {
+                    cur == null -> cond.fromStepId
+                    renameMap != null && cur in renameMap -> {
+                        counter[0]++
+                        renameMap.getValue(cur)
+                    }
+                    validStepIds != null && cur !in validStepIds -> {
+                        counter[0]++
+                        null
+                    }
+                    else -> cond.fromStepId
+                }
+                if (next == cond.fromStepId) cond else cond.copy(fromStepId = next)
+            }
+            is StopCondition.AllOf -> {
+                val nextList = cond.conditions.map { rewriteStopConditionRefs(it, renameMap, validStepIds, counter) }
+                if (nextList == cond.conditions) cond else cond.copy(conditions = nextList)
+            }
+            is StopCondition.AnyOf -> {
+                val nextList = cond.conditions.map { rewriteStopConditionRefs(it, renameMap, validStepIds, counter) }
+                if (nextList == cond.conditions) cond else cond.copy(conditions = nextList)
+            }
+            is StopCondition.Not -> {
+                val nextInner = rewriteStopConditionRefs(cond.condition, renameMap, validStepIds, counter)
+                if (nextInner == cond.condition) cond else cond.copy(condition = nextInner)
+            }
+            else -> cond
+        }
+
+        private fun rewriteStepIdReferences(root: LoopNode, renameMap: Map<String, String>): LoopNode {
+            val counter = IntArray(1)
+            fun walk(node: LoopNode): LoopNode = when (node) {
+                is LoopNode.Step -> node
+                is LoopNode.Sequence -> {
+                    val nextSteps = node.steps.map(::walk)
+                    if (nextSteps == node.steps) node else node.copy(steps = nextSteps)
+                }
+                is LoopNode.Repeat -> {
+                    val nextStop = rewriteStopConditionRefs(node.stopWhen, renameMap, null, counter)
+                    val nextBody = walk(node.body)
+                    if (nextStop == node.stopWhen && nextBody === node.body) node else node.copy(stopWhen = nextStop, body = nextBody)
+                }
+                is LoopNode.Parallel -> {
+                    val nextBranches = node.branches.map { br ->
+                        val nextNode = walk(br.node)
+                        if (nextNode === br.node) br else br.copy(node = nextNode)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextSel = when (val s = node.selector) {
+                        is BranchSelector.LastVerdict -> {
+                            val cur = s.stepId?.trim()
+                            if (cur != null && cur in renameMap) {
+                                counter[0]++
+                                s.copy(stepId = renameMap.getValue(cur))
+                            } else s
+                        }
+                        is BranchSelector.LastVerifierPassed -> {
+                            val cur = s.stepId?.trim()
+                            if (cur != null && cur in renameMap) {
+                                counter[0]++
+                                s.copy(stepId = renameMap.getValue(cur))
+                            } else s
+                        }
+                        else -> s
+                    }
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var casesChanged = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v)
+                        if (nv !== v) casesChanged = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let(::walk)
+                    if (nextSel == node.selector && !casesChanged && nextOther === node.otherwise) {
+                        node
+                    } else {
+                        node.copy(selector = nextSel, cases = nextCases, otherwise = nextOther)
+                    }
+                }
+            }
+            val result = walk(root)
+            return if (counter[0] > 0) result else root
+        }
+
+        private fun collectProducedSlots(root: LoopNode, initialKeys: Set<String>): Set<String> {
+            val slots = HashSet<String>(initialKeys)
+            fun walk(node: LoopNode) {
+                when (node) {
+                    is LoopNode.Step -> node.writeSlot?.trim()?.takeIf { it.isNotEmpty() }?.let { slots += it }
+                    is LoopNode.Sequence -> node.steps.forEach(::walk)
+                    is LoopNode.Repeat -> {
+                        node.emitOnExitSlot?.trim()?.takeIf { it.isNotEmpty() }?.let { slots += it }
+                        walk(node.body)
+                    }
+                    is LoopNode.Parallel -> node.branches.forEach { walk(it.node) }
+                    is LoopNode.Branch -> {
+                        node.cases.values.forEach(::walk)
+                        node.otherwise?.let(::walk)
+                    }
+                }
+            }
+            walk(root)
+            return slots
+        }
+
+        private fun collectProducedOrClosedMailboxes(root: LoopNode): Set<String> {
+            val channels = HashSet<String>()
+            fun walk(node: LoopNode) {
+                when (node) {
+                    is LoopNode.Step -> node.publishToMailbox?.trim()?.takeIf { it.isNotEmpty() }?.let { channels += it }
+                    is LoopNode.Sequence -> node.steps.forEach(::walk)
+                    is LoopNode.Repeat -> {
+                        for (ch in node.closeMailboxesOnExit) {
+                            ch.trim().takeIf { it.isNotEmpty() }?.let { channels += it }
+                        }
+                        walk(node.body)
+                    }
+                    is LoopNode.Parallel -> node.branches.forEach { walk(it.node) }
+                    is LoopNode.Branch -> {
+                        node.cases.values.forEach(::walk)
+                        node.otherwise?.let(::walk)
+                    }
+                }
+            }
+            walk(root)
+            return channels
+        }
+
+        private fun rewriteOrPruneReadSlots(root: LoopNode, oldSlot: String, newSlot: String?): LoopNode {
+            fun walk(node: LoopNode): LoopNode = when (node) {
+                is LoopNode.Step -> {
+                    if (node.readSlots.none { it.trim() == oldSlot }) {
+                        node
+                    } else {
+                        val updated = buildList {
+                            for (s in node.readSlots) {
+                                if (s.trim() == oldSlot) {
+                                    if (newSlot != null && newSlot !in this) add(newSlot)
+                                } else if (s !in this) {
+                                    add(s)
+                                }
+                            }
+                        }
+                        node.copy(readSlots = updated)
+                    }
+                }
+                is LoopNode.Sequence -> {
+                    val next = node.steps.map(::walk)
+                    if (next == node.steps) node else node.copy(steps = next)
+                }
+                is LoopNode.Repeat -> {
+                    val nextBody = walk(node.body)
+                    if (nextBody === node.body) node else node.copy(body = nextBody)
+                }
+                is LoopNode.Parallel -> {
+                    val nextBranches = node.branches.map { br ->
+                        val nn = walk(br.node)
+                        if (nn === br.node) br else br.copy(node = nn)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var changed = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v)
+                        if (nv !== v) changed = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let(::walk)
+                    if (!changed && nextOther === node.otherwise) node else node.copy(cases = nextCases, otherwise = nextOther)
+                }
+            }
+            return walk(root)
+        }
+
+        private fun rewriteOrPruneMailboxChannel(root: LoopNode, oldChannel: String, newChannel: String?): LoopNode {
+            fun walk(node: LoopNode): LoopNode = when (node) {
+                is LoopNode.Step -> {
+                    if (node.consumeMailbox?.trim() == oldChannel) {
+                        node.copy(consumeMailbox = newChannel)
+                    } else {
+                        node
+                    }
+                }
+                is LoopNode.Sequence -> {
+                    val next = node.steps.map(::walk)
+                    if (next == node.steps) node else node.copy(steps = next)
+                }
+                is LoopNode.Repeat -> {
+                    val trig = node.trigger
+                    val nextTrig = if (trig is TriggerPolicy.OnMailbox && trig.channel.trim() == oldChannel && newChannel != null) {
+                        trig.copy(channel = newChannel)
+                    } else {
+                        trig
+                    }
+                    val nextClose = if (node.closeMailboxesOnExit.any { it.trim() == oldChannel }) {
+                        buildList {
+                            for (c in node.closeMailboxesOnExit) {
+                                if (c.trim() == oldChannel) {
+                                    if (newChannel != null && newChannel !in this) add(newChannel)
+                                } else if (c !in this) {
+                                    add(c)
+                                }
+                            }
+                        }
+                    } else {
+                        node.closeMailboxesOnExit
+                    }
+                    val nextBody = walk(node.body)
+                    if (nextTrig == trig && nextClose == node.closeMailboxesOnExit && nextBody === node.body) {
+                        node
+                    } else {
+                        node.copy(trigger = nextTrig, closeMailboxesOnExit = nextClose, body = nextBody)
+                    }
+                }
+                is LoopNode.Parallel -> {
+                    val nextBranches = node.branches.map { br ->
+                        val nn = walk(br.node)
+                        if (nn === br.node) br else br.copy(node = nn)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var changed = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v)
+                        if (nv !== v) changed = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let(::walk)
+                    if (!changed && nextOther === node.otherwise) node else node.copy(cases = nextCases, otherwise = nextOther)
+                }
+            }
+            return walk(root)
+        }
+
+        private fun pruneOrphanReadSlots(root: LoopNode, producedSlots: Set<String>): Pair<LoopNode, Int> {
+            val counter = IntArray(1)
+            fun walk(node: LoopNode): LoopNode = when (node) {
+                is LoopNode.Step -> {
+                    if (node.readSlots.isEmpty()) {
+                        node
+                    } else {
+                        val filtered = node.readSlots.filter { it.trim() in producedSlots }
+                        val removed = node.readSlots.size - filtered.size
+                        if (removed > 0) {
+                            counter[0] += removed
+                            node.copy(readSlots = filtered)
+                        } else {
+                            node
+                        }
+                    }
+                }
+                is LoopNode.Sequence -> {
+                    val next = node.steps.map(::walk)
+                    if (next == node.steps) node else node.copy(steps = next)
+                }
+                is LoopNode.Repeat -> {
+                    val nextBody = walk(node.body)
+                    if (nextBody === node.body) node else node.copy(body = nextBody)
+                }
+                is LoopNode.Parallel -> {
+                    val nextBranches = node.branches.map { br ->
+                        val nn = walk(br.node)
+                        if (nn === br.node) br else br.copy(node = nn)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var changed = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v)
+                        if (nv !== v) changed = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let(::walk)
+                    if (!changed && nextOther === node.otherwise) node else node.copy(cases = nextCases, otherwise = nextOther)
+                }
+            }
+            val result = walk(root)
+            return (if (counter[0] > 0) result else root) to counter[0]
+        }
+
+        private fun pruneOrphanConsumeMailboxes(root: LoopNode, producedChannels: Set<String>): Pair<LoopNode, Int> {
+            val counter = IntArray(1)
+            fun walk(node: LoopNode, insideFirstComplete: Boolean): LoopNode = when (node) {
+                is LoopNode.Step -> {
+                    val ch = node.consumeMailbox?.trim()?.takeIf { it.isNotEmpty() }
+                    if (ch != null && ch !in producedChannels && !insideFirstComplete) {
+                        counter[0]++
+                        node.copy(consumeMailbox = null)
+                    } else {
+                        node
+                    }
+                }
+                is LoopNode.Sequence -> {
+                    val next = node.steps.map { walk(it, insideFirstComplete) }
+                    if (next == node.steps) node else node.copy(steps = next)
+                }
+                is LoopNode.Repeat -> {
+                    val nextBody = walk(node.body, insideFirstComplete)
+                    if (nextBody === node.body) node else node.copy(body = nextBody)
+                }
+                is LoopNode.Parallel -> {
+                    val childFc = insideFirstComplete || node.join == JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS
+                    val nextBranches = node.branches.map { br ->
+                        val nn = walk(br.node, childFc)
+                        if (nn === br.node) br else br.copy(node = nn)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var changed = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v, insideFirstComplete)
+                        if (nv !== v) changed = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let { walk(it, insideFirstComplete) }
+                    if (!changed && nextOther === node.otherwise) node else node.copy(cases = nextCases, otherwise = nextOther)
+                }
+            }
+            val result = walk(root, false)
+            return (if (counter[0] > 0) result else root) to counter[0]
+        }
+
+        private fun pruneDanglingAndOutOfScopeStepReferences(root: LoopNode, validStepIds: Set<String>): Pair<LoopNode, Int> {
+            val counter = IntArray(1)
+            fun walk(node: LoopNode): LoopNode = when (node) {
+                is LoopNode.Step -> node
+                is LoopNode.Sequence -> {
+                    val nextSteps = node.steps.map(::walk)
+                    if (nextSteps == node.steps) node else node.copy(steps = nextSteps)
+                }
+                is LoopNode.Repeat -> {
+                    val nextBody = walk(node.body)
+                    val bodyStepIds = collectAllStepIds(nextBody)
+                    val nextStop = rewriteStopConditionRefs(node.stopWhen, null, bodyStepIds, counter)
+                    if (nextStop == node.stopWhen && nextBody === node.body) node else node.copy(stopWhen = nextStop, body = nextBody)
+                }
+                is LoopNode.Parallel -> {
+                    val nextBranches = node.branches.map { br ->
+                        val nextNode = walk(br.node)
+                        if (nextNode === br.node) br else br.copy(node = nextNode)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextSel = when (val s = node.selector) {
+                        is BranchSelector.LastVerdict -> {
+                            val cur = s.stepId?.trim()
+                            if (!cur.isNullOrEmpty() && cur !in validStepIds) {
+                                counter[0]++
+                                s.copy(stepId = null)
+                            } else s
+                        }
+                        is BranchSelector.LastVerifierPassed -> {
+                            val cur = s.stepId?.trim()
+                            if (!cur.isNullOrEmpty() && cur !in validStepIds) {
+                                counter[0]++
+                                s.copy(stepId = null)
+                            } else s
+                        }
+                        else -> s
+                    }
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var casesChanged = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v)
+                        if (nv !== v) casesChanged = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let(::walk)
+                    if (nextSel == node.selector && !casesChanged && nextOther === node.otherwise) {
+                        node
+                    } else {
+                        node.copy(selector = nextSel, cases = nextCases, otherwise = nextOther)
+                    }
+                }
+            }
+            val result = walk(root)
+            return (if (counter[0] > 0) result else root) to counter[0]
+        }
+
+        private fun deduplicateRolePromptSteps(root: LoopNode, roles: Map<String, RoleEntry>): Pair<LoopNode, Int> {
+            val counter = IntArray(1)
+            fun walk(node: LoopNode): LoopNode = when (node) {
+                is LoopNode.Step -> {
+                    val stepTrim = node.promptTemplate.trim()
+                    val roleTrim = roles[node.roleId]?.spec?.systemPrompt?.trim().orEmpty()
+                    if (stepTrim.isNotEmpty() && roleTrim.isNotEmpty() && stepTrim == roleTrim) {
+                        counter[0]++
+                        node.copy(promptTemplate = "")
+                    } else {
+                        node
+                    }
+                }
+                is LoopNode.Sequence -> {
+                    val nextSteps = node.steps.map(::walk)
+                    if (nextSteps == node.steps) node else node.copy(steps = nextSteps)
+                }
+                is LoopNode.Repeat -> {
+                    val nextBody = walk(node.body)
+                    if (nextBody === node.body) node else node.copy(body = nextBody)
+                }
+                is LoopNode.Parallel -> {
+                    val nextBranches = node.branches.map { br ->
+                        val nextNode = walk(br.node)
+                        if (nextNode === br.node) br else br.copy(node = nextNode)
+                    }
+                    if (nextBranches == node.branches) node else node.copy(branches = nextBranches)
+                }
+                is LoopNode.Branch -> {
+                    val nextCases = LinkedHashMap<String, LoopNode>(node.cases.size)
+                    var changed = false
+                    for ((k, v) in node.cases) {
+                        val nv = walk(v)
+                        if (nv !== v) changed = true
+                        nextCases[k] = nv
+                    }
+                    val nextOther = node.otherwise?.let(::walk)
+                    if (!changed && nextOther === node.otherwise) node else node.copy(cases = nextCases, otherwise = nextOther)
+                }
+            }
+            val result = walk(root)
+            return (if (counter[0] > 0) result else root) to counter[0]
         }
     }
 }

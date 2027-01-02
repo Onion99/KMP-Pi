@@ -77,8 +77,10 @@ public object LoopPresets {
             val isReviewer = rid.contains("review", ignoreCase = true) ||
                 rid.contains("audit", ignoreCase = true)
             val stepPrompt = when {
-                rid.equals("planner", ignoreCase = true) -> S.loopPresetRingPlannerStepPrompt
-                rid.equals("coder", ignoreCase = true) -> S.loopPresetRingCoderStepPrompt
+                // Built-in planner & coder carry their authoritative instructions in role.systemPrompt;
+                // leaving promptTemplate blank eliminates 100% duplicate prompt text while staying clean in Studio.
+                rid.equals("planner", ignoreCase = true) -> ""
+                rid.equals("coder", ignoreCase = true) -> ""
                 isReviewer -> S.loopDefaultReadOnlyStepPrompt(rid)
                 else -> S.loopPresetRingStageStepPrompt(rid)
             }

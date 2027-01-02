@@ -49,6 +49,53 @@ private val READ_ONLY_FALLBACK_TOOLS: List<String> = listOf("read", "grep", "fin
 private val WRITE_TOOL_NAMES: Set<String> = setOf("write", "edit", "bash", "powershell")
 
 /**
+ * Pure single source of truth for runtime tool/MCP/CLI-permission resolution shared by both
+ * live [TrackSessionManager] step execution and [LoopPromptDryRunCompiler] zero-side-effect previews.
+ */
+public data class ResolvedRoleRuntimeConfig(
+    val effectiveReadOnly: Boolean,
+    val effectiveNoTools: Boolean,
+    val effectiveTools: List<String>?,
+    val effectiveEnableMcp: Boolean,
+    val effectiveCliPermission: CliPermissionPolicy?,
+)
+
+public fun resolveEffectiveRoleRuntime(
+    role: RoleSpec,
+    forceReadOnly: Boolean,
+    projectTrusted: Boolean,
+    hasMcpManager: Boolean,
+): ResolvedRoleRuntimeConfig {
+    val isReadOnly = role.readOnly || forceReadOnly
+    val effectiveNoTools = role.noTools
+    val effectiveTools: List<String>? = if (effectiveNoTools) {
+        emptyList()
+    } else if (isReadOnly) {
+        val configured = role.toolNames ?: READ_ONLY_FALLBACK_TOOLS
+        configured.filterNot { it.lowercase() in WRITE_TOOL_NAMES }
+    } else {
+        role.toolNames
+    }
+    val effectiveEnableMcp = if (isReadOnly || effectiveNoTools || !projectTrusted) {
+        false
+    } else {
+        role.enableMcp ?: hasMcpManager
+    }
+    val effectiveCliPermission = when {
+        isReadOnly -> CliPermissionPolicy.PLAN
+        role.cliPermission != null -> role.cliPermission
+        else -> null
+    }
+    return ResolvedRoleRuntimeConfig(
+        effectiveReadOnly = isReadOnly,
+        effectiveNoTools = effectiveNoTools,
+        effectiveTools = effectiveTools,
+        effectiveEnableMcp = effectiveEnableMcp,
+        effectiveCliPermission = effectiveCliPermission,
+    )
+}
+
+/**
  * Shared long-lived runtime chassis for a loop execution.
  * Owns (or borrows without owning, when launched inside InteractiveMode) heavy singletons:
  * [SettingsManager], frozen [ModelRegistry], [AuthManager], [ApiRegistry]/[StreamFn],
@@ -679,29 +726,17 @@ public class TrackSessionManager(
             SessionManager.inMemory(effectiveCwd)
         }
 
-        // Runtime-enforced read-only isolation: strip write tools, disable MCP unless explicitly enabled,
-        // and force CLI backend permission to PLAN (never trusting ambient YOLO default).
-        val effectiveNoTools = role.noTools
-        val effectiveTools: List<String>? = if (effectiveNoTools) {
-            emptyList()
-        } else if (isReadOnly) {
-            val configured = role.toolNames ?: READ_ONLY_FALLBACK_TOOLS
-            configured.filterNot { it.lowercase() in WRITE_TOOL_NAMES }
-        } else {
-            role.toolNames
-        }
-        val effectiveEnableMcp = if (isReadOnly || effectiveNoTools || !host.projectTrusted) {
-            false
-        } else {
-            role.enableMcp ?: (host.mcpManager != null)
-        }
-        // Enforce PLAN on explicitly read-only roles/workspaces, but preserve configured CLI permissions
-        // without downgrading when running in an untrusted project directory.
-        val effectiveCliPermission = when {
-            isReadOnly -> CliPermissionPolicy.PLAN
-            role.cliPermission != null -> role.cliPermission
-            else -> null
-        }
+        // Runtime-enforced read-only isolation via shared pure resolver (single source of truth with Dry-Run preview).
+        val runtimeCfg = resolveEffectiveRoleRuntime(
+            role = role,
+            forceReadOnly = isReadOnly,
+            projectTrusted = host.projectTrusted,
+            hasMcpManager = host.mcpManager != null,
+        )
+        val effectiveNoTools = runtimeCfg.effectiveNoTools
+        val effectiveTools = runtimeCfg.effectiveTools
+        val effectiveEnableMcp = runtimeCfg.effectiveEnableMcp
+        val effectiveCliPermission = runtimeCfg.effectiveCliPermission
 
         val explicitModel = if (role.modelSpec == null && role.provider == null && role.cliBackend == null) {
             host.defaultModel

@@ -534,6 +534,21 @@ public class LoopStateMachine(
         return true to hist
     }
 
+    /**
+     * Returns the last recorded outcome under [iterPath] without mutating newer outcomes hydrated
+     * from subsequent iterations, allowing resume to fast-forward past superseded iterations cleanly.
+     */
+    public fun latestCompletedOutcomeUnderPrefix(iterPath: String): StepOutcome? {
+        val prefix = "$iterPath/"
+        var latest: StepOutcome? = null
+        for ((path, outcome) in completedOutcomesByNodePath) {
+            if (path == iterPath || path.startsWith(prefix)) {
+                latest = outcome
+            }
+        }
+        return latest
+    }
+
     public fun lookupOutcome(stepId: String?, trackId: String): StepOutcome? =
         if (!stepId.isNullOrBlank()) {
             lastOutcomeByTrackAndStep[trackId to stepId] ?: lastOutcomeByStepId[stepId]

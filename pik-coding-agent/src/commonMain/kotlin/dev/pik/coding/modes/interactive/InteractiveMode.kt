@@ -76,6 +76,7 @@ import dev.pik.coding.loop.LoopPlanAiDrafter
 import dev.pik.coding.loop.LoopPlanLoader
 import dev.pik.coding.loop.LoopPresetInfo
 import dev.pik.coding.loop.LoopPresets
+import dev.pik.coding.loop.LoopPromptDryRunCompiler
 import dev.pik.coding.loop.LoopRoleStore
 import dev.pik.coding.loop.LoopSecurityException
 import dev.pik.coding.loop.LoopStudioDraft
@@ -84,6 +85,7 @@ import dev.pik.coding.loop.RoleSource
 import dev.pik.coding.loop.StepExecutionRecord
 import dev.pik.coding.modes.interactive.loop.LoopNodeEditorModal
 import dev.pik.coding.modes.interactive.loop.LoopRoleEditorModal
+import dev.pik.coding.modes.interactive.loop.LoopStepDryRunModal
 import dev.pik.coding.modes.interactive.loop.LoopStudioModal
 import dev.pik.coding.modes.interactive.loop.LoopTuiController
 import dev.pik.coding.modes.interactive.loop.RoleSaveScope
@@ -4628,6 +4630,104 @@ public class InteractiveMode(
                 )
                 closeOverlay()
                 showModalComponent(S.loopSavePlanIdTitle, idModal, widthPercent = 70, maxWidth = 84)
+                tui.renderNow()
+            },
+            onQuickSaveInPlace = { currentDraft, _ ->
+                val targetPath = currentDraft.sourcePath?.trim()?.takeIf { it.isNotEmpty() }
+                if (targetPath == null) {
+                    false
+                } else if (currentDraft.fromProjectConfig && !session.isProjectTrusted) {
+                    showToast(S.loopSavePlanFailed("Untrusted project workspace"), InteractiveTheme::error)
+                    true
+                } else {
+                    val planToSave = currentDraft.toLoopPlan(pruneUnusedRoles = true).copy(sourcePath = null)
+                    runCatching {
+                        val toProject = currentDraft.fromProjectConfig
+                        val savedPath = if (
+                            targetPath.replace('\\', '/').endsWith("/.pik/loops/${currentDraft.planId}.json", ignoreCase = true) ||
+                            targetPath.replace('\\', '/').endsWith("/loops/${currentDraft.planId}.json", ignoreCase = true)
+                        ) {
+                            LoopRoleStore.savePlanJson(
+                                plan = planToSave,
+                                toProject = toProject,
+                                cwd = session.cwd,
+                                agentDir = session.agentDir,
+                                projectTrusted = session.isProjectTrusted,
+                                fs = session.fs,
+                            )
+                        } else {
+                            val json = dev.pik.ai.model.PikAiJson.encodeToString(
+                                dev.pik.coding.loop.LoopPlan.serializer(),
+                                planToSave,
+                            )
+                            session.fs.writeAtomicText(targetPath, json + "\n")
+                            targetPath
+                        }
+                        val savedSpec = LoopPlanLoader.canonicalSavedPlanSpec(
+                            planId = currentDraft.planId,
+                            savedPath = savedPath,
+                            toProject = toProject,
+                            cwd = session.cwd,
+                            fs = session.fs,
+                        )
+                        recordLastLoopTemplate(savedSpec)
+                        studioModal.markPlanSaved(
+                            savedPath = savedPath,
+                            planId = currentDraft.planId,
+                            fromProjectConfig = toProject,
+                            templateSpec = savedSpec,
+                        )
+                        showToast(S.loopSavePlanSuccess(savedPath), InteractiveTheme::success)
+                        tui.renderNow()
+                    }.onFailure { err ->
+                        showToast(S.loopSavePlanFailed(err.message), InteractiveTheme::error)
+                        tui.renderNow()
+                    }
+                    true
+                }
+            },
+            onQuickEditRolePrompt = { entry, apply ->
+                closeOverlay()
+                openMultilineEditor(
+                    title = S.loopEditRolePromptTitle,
+                    prompt = S.loopEditRolePromptHint,
+                    initial = entry.spec.systemPrompt.orEmpty(),
+                    onDone = apply,
+                    onReturnTo = ::showStudio,
+                )
+            },
+            onQuickEditStepPrompt = { step, apply ->
+                closeOverlay()
+                openMultilineEditor(
+                    title = S.loopEditStepPromptTitle(step.id),
+                    prompt = S.loopEditStepPromptHint,
+                    initial = step.promptTemplate,
+                    onDone = apply,
+                    onReturnTo = ::showStudio,
+                )
+            },
+            onPreviewStepDryRun = { step, role, plan ->
+                val preview = LoopPromptDryRunCompiler.compile(
+                    plan = plan,
+                    step = step,
+                    role = role,
+                    modelRegistry = session.modelRegistry,
+                    defaultModel = session.model,
+                    cliSettings = session.settingsManager.getCliBackendsSettings(),
+                    projectTrusted = session.isProjectTrusted,
+                    hasMcpManager = session.mcpManager != null,
+                )
+                val dryModal = LoopStepDryRunModal(
+                    preview = preview,
+                    keybindings = keybindings,
+                    viewportHeightProvider = { (terminal.rows - 6).coerceIn(12, 36) },
+                    onClose = {
+                        closeOverlay()
+                        showStudio()
+                    },
+                )
+                closeOverlay()
+                showModalComponent(S.loopDryRunTitle(step.id), dryModal, widthPercent = 90, maxWidth = 116)
                 tui.renderNow()
             },
             onLaunch = { plan ->

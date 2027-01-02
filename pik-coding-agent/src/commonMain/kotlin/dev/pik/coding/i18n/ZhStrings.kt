@@ -632,6 +632,7 @@ public object ZhStrings : PikStrings {
     override val loopSavePlanScopeTitle: String = "选择蓝图保存位置"
     override val loopSavePlanIdTitle: String = "保存 LoopPlan JSON"
     override fun loopRestoredLastTemplate(name: String): String = "✓ 已恢复上次模板「$name」"
+    override fun loopDryRunTitle(stepId: String): String = "Dry-Run 预览 · $stepId（零副作用）"
 
     // LoopStudioModal internals
     override val studioUnsavedTag: String = " · 未保存"
@@ -698,6 +699,7 @@ public object ZhStrings : PikStrings {
     override val studioRoleFilterPlaceholder: String = "筛选角色..."
     override val studioRoleToolsLabel: String = "工具："
     override val studioRoleAllTools: String = "全部工具"
+    override val studioRoleSystemPromptLabel: String = "角色设定："
     override val studioRolePromptEmpty: String = "（未设系统提示词，按 E 编写）"
     override val studioRoleNoMatch: String = "（无匹配角色）"
     override val studioOtherRolesDivider: String = "── 其他可用角色 ──"
@@ -712,6 +714,8 @@ public object ZhStrings : PikStrings {
     override val studioStepsFooter: String = "E编 · R换角色 · Shift+R循环 · P并行 · B分支 · Alt↑↓移 · X删"
     override fun studioNodeStepTitle(id: String, roleId: String, reuse: Boolean): String =
         "步骤 $id · @$roleId · ${if (reuse) "复用会话" else "全新会话"}"
+    override val studioStepTaskLabel: String = "步骤任务："
+    override val studioStepTaskInheritHint: String = "（沿用角色设定与目标，按 E 可细化）"
     override fun studioNodeRepeatTitle(id: String, maxIter: Int): String = "循环 $id · 最多 $maxIter 轮"
     override val studioNodeRepeatHint: String = "按 E 改轮次/终止条件/触发器 · Shift+R 可再嵌套"
     override fun studioNodeParallelTitle(id: String, join: String): String = "并行 $id · join=$join"
@@ -724,15 +728,37 @@ public object ZhStrings : PikStrings {
     override val studioGoalPlaceholder: String = "输入本轮目标（AI 起草会自动填入）..."
     override val studioGoalEmptyHint: String = "（按 G 编辑目标，AI 起草会自动填充）"
     override fun studioValidationPassed(roles: Int, steps: Int, warnings: Int): String {
-        val w = if (warnings > 0) " · ⚠ $warnings 警告" else ""
+        val w = if (warnings > 0) " · ⚠ $warnings 警告（J定位/F修复）" else ""
         return "  ✓ 校验通过 · $roles 角色 · $steps 步骤 · 可启动$w"
     }
     override fun studioValidationFailed(errors: Int, firstPath: String, firstMsg: String): String =
         "  ✖ 校验阻断 ($errors)：$firstPath — $firstMsg"
     override fun studioGlobalFooterWide(aiCount: Int): String {
         val w = if (aiCount > 0) " · W存AI($aiCount)" else ""
-        return "Alt+G AI起草 · Tab 切栏$w · T 模板 · U 撤销 · Ctrl+S 保存 · Ctrl+Enter 启动 · Esc 关闭"
+        return "Alt+G AI起草 · Tab 切栏 · V 预览 · J/F 诊修$w · T 模板 · Ctrl+E 直编 · Ctrl+S 保存 · Ctrl+Enter 启动"
     }
+    override fun studioAutoFixedBanner(count: Int): String = "✓ 已一键修复 $count 项语义/漂移问题（可按 U 撤销）"
+    override val studioNoFixableIssuesBanner: String = "当前没有可自动修复的断链、重复或角色漂移问题"
+    override fun studioJumpedToIssueBanner(path: String, message: String): String = "已定位问题 [$path]：$message"
+    override val studioNoIssuesBanner: String = "当前蓝图无校验错误或警告"
+    override val studioRoleDriftedBadge: String = "漂移"
+    override fun studioSyncedRoleBanner(roleId: String): String = "✓ 已从磁盘角色卡同步 @$roleId（可按 U 撤销）"
+    override fun studioSyncedAllRolesBanner(count: Int): String = "✓ 已从磁盘同步 $count 个漂移角色卡（可按 U 撤销）"
+    override val studioNoDriftedRolesBanner: String = "当前角色与磁盘角色卡一致，无需同步"
+    override fun studioStepTaskUpdatedBanner(stepId: String): String = "✓ 已更新步骤任务 $stepId"
+    override fun studioRolePromptUpdatedBanner(roleId: String): String = "✓ 已更新角色设定 @$roleId"
+    override val studioDryRunEmpty: String = "（空）"
+    override val studioDryRunModeCli: String = "外部 CLI"
+    override val studioDryRunModeApi: String = "API 模型"
+    override fun studioDryRunRuntimeLine(tools: String, perm: String, mcp: String, sessionPolicy: String): String =
+        "工具：$tools · 权限：$perm · MCP：$mcp · 会话：$sessionPolicy"
+    override fun studioDryRunMetricsLine(sysChars: Int, userChars: Int, estTokens: Int): String =
+        "载荷：System ${sysChars} 字 + User ${userChars} 字 ≈ $estTokens tokens（<2ms 本地零副作用预演）"
+    override val studioDryRunDuplicateWarn: String = "⚠ 检测到步骤任务与角色设定完全重复，建议留空步骤任务避免双倍发送"
+    override fun studioDryRunPlaceholders(note: String): String = "运行期动态块：$note"
+    override fun studioDryRunSystemHeading(chars: Int): String = "── System Prompt（角色设定 · ${chars} 字）──"
+    override fun studioDryRunUserHeading(chars: Int): String = "── Compiled User Prompt（最终发给模型 · ${chars} 字）──"
+    override fun studioDryRunFooter(posTag: String): String = "↑↓/PgUp/PgDn 滚动$posTag · Esc / Enter / V 返回 Loop Studio"
 
     // LoopRoleEditorModal
     override val roleErrInvalidId: String = "Role ID 无效：仅支持字母、数字、. _ -（如 sec-reviewer）"
@@ -756,6 +782,7 @@ public object ZhStrings : PikStrings {
     override val roleMcpLabel: String = "MCP 开关"
     override val roleMcpEnabled: String = "true（启用）"
     override val roleMcpDisabled: String = "false（禁用）"
+    override val roleSystemPromptLabel: String = "角色设定"
     override fun rolePromptLinesSuffix(lines: Int): String = " [${lines}行 · Ctrl+E]"
     override val rolePromptPlaceholder: String = "写清角色职责、边界与返回状态词..."
     override val rolePromptEmptyPreview: String = "（未设置，按 Ctrl+E 多行编辑）"
@@ -773,8 +800,9 @@ public object ZhStrings : PikStrings {
     override val nodeErrMaxIterPositive: String = "最大轮次必须为正整数"
     override val nodeErrBranchNeedsCase: String = "Branch 至少需要一个 case 或 otherwise 兜底"
     override val nodeStepRoleLabel: String = "绑定角色"
-    override val nodeStepPromptLabel: String = "Prompt 模板"
-    override val nodeStepPromptPlaceholder: String = "这一步要做什么、产出什么（可选）..."
+    override val nodeStepPromptLabel: String = "步骤任务"
+    override val nodeStepPromptPlaceholder: String = "留空沿用角色设定与目标，可按需细化本步指令..."
+    override val nodeStepPromptInheritPreview: String = "（沿用角色设定与目标）"
     override fun nodeStepPromptLines(lines: Int): String = " [${lines}行·Ctrl+E]"
     override val nodeStepSessionLabel: String = "会话策略"
     override val nodeStepSessionReuse: String = "ReuseRole（复用会话）"

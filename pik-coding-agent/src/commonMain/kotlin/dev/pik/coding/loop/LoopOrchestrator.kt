@@ -768,6 +768,17 @@ public class LoopOrchestrator(
                 if (!checkGlobalBudget(trackId)) break
 
                 val iterPath = "$nodePath#$iter"
+                val nextIterAlreadyStarted = hasCompletedUnderPrefix("$nodePath#${iter + 1}")
+                if (nextIterAlreadyStarted) {
+                    // During resume replay, iteration (iter + 1) already has committed ledger records,
+                    // proving iteration `iter` was already superseded (even if a step in `iter` failed with
+                    // countsAsCompleted=false before advancing). Fast-forward without re-executing `iter`.
+                    stateLock.withLock { state.latestCompletedOutcomeUnderPrefix(iterPath) }?.let { prevOut ->
+                        lastOutcome = prevOut
+                        pendingUpstream = emptyList()
+                    }
+                    continue
+                }
                 val replayingIter = hasCompletedUnderPrefix(iterPath)
 
                 // Trigger wait before iteration (skipped for already-completed replayed iterations)
@@ -802,11 +813,6 @@ public class LoopOrchestrator(
                 if (bodyOutcome != null) lastOutcome = bodyOutcome
 
                 if (isTrackStopped(trackId)) break
-                // During resume replay, if iteration iter+1 already has committed steps in the ledger,
-                // iteration iter did not terminate the loop originally — advance directly without re-running external stop commands.
-                if (hasCompletedUnderPrefix("$nodePath#${iter + 1}")) {
-                    continue
-                }
                 if (evaluateStopCondition(repeat.stopWhen, trackId, workspace.effectiveCwd)) {
                     stopConditionMet = true
                     break

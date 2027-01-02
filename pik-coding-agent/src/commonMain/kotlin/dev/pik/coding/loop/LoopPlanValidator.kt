@@ -60,7 +60,7 @@ public object LoopPlanValidator {
                 issues += error("EMPTY_ROLE_ID", rolePath, "Role id cannot be blank")
             }
             if (role.id != key) {
-                issues += warning("ROLE_KEY_MISMATCH", rolePath, "Role map key '$key' differs from role.id '${role.id}'")
+                issues += error("ROLE_KEY_MISMATCH", rolePath, "Role map key '$key' differs from role.id '${role.id}'")
             }
             if (fromProjectConfig && !projectTrusted) {
                 if (role.cliPermission == CliPermissionPolicy.ACCEPT_EDITS ||
@@ -102,6 +102,7 @@ public object LoopPlanValidator {
         }
 
         val seenNodeIds = HashSet<String>()
+        val symbols = PlanSymbolTable(plan.initialBlackboard.keys)
         validateNode(
             node = plan.root,
             path = "root",
@@ -109,15 +110,134 @@ public object LoopPlanValidator {
             baseCwd = baseCwd,
             anchorCwd = baseCwd,
             enclosingReadOnly = false,
+            insideFirstCompleteParallel = false,
             projectTrusted = projectTrusted,
             fromProjectConfig = fromProjectConfig,
             seenNodeIds = seenNodeIds,
             ancestorTrackIds = emptySet(),
             fs = fs,
+            symbols = symbols,
             issues = issues,
         )
+        validateSemanticReferences(symbols, issues)
 
         return LoopValidationResult(issues)
+    }
+
+    private data class StopStepRef(
+        val path: String,
+        val fromStepId: String,
+        val repeatId: String,
+        val bodyStepStartIdx: Int,
+        val bodyStepEndIdx: Int,
+    )
+
+    private data class MailboxTriggerRef(
+        val path: String,
+        val repeatId: String,
+        val channel: String,
+        val idleTimeoutMs: Long?,
+        val insideFirstCompleteParallel: Boolean,
+    )
+
+    private data class ConsumeMailboxRef(
+        val path: String,
+        val channel: String,
+        val stepId: String,
+        val insideFirstCompleteParallel: Boolean,
+    )
+
+    private class PlanSymbolTable(initialBlackboardKeys: Set<String>) {
+        val allStepIds = HashSet<String>()
+        val orderedStepIds = ArrayList<String>()
+        val publishedMailboxes = HashSet<String>()
+        val closedMailboxes = HashSet<String>()
+        val writtenSlots = HashSet<String>(initialBlackboardKeys)
+        val stopStepRefs = ArrayList<StopStepRef>()
+        val branchStepRefs = ArrayList<Triple<String, String, String>>() // (path, stepId, branchId)
+        val mailboxTriggers = ArrayList<MailboxTriggerRef>()
+        val consumeMailboxRefs = ArrayList<ConsumeMailboxRef>()
+        val readSlotRefs = ArrayList<Triple<String, String, String>>() // (path, slotKey, stepId)
+    }
+
+    private fun validateSemanticReferences(
+        symbols: PlanSymbolTable,
+        issues: MutableList<LoopValidationIssue>,
+    ) {
+        for (ref in symbols.stopStepRefs) {
+            if (ref.fromStepId !in symbols.allStepIds) {
+                issues += error(
+                    "DANGLING_STOP_STEP_ID",
+                    ref.path,
+                    "Repeat '${ref.repeatId}' stopWhen references missing step '${ref.fromStepId}'; stop condition can never match",
+                )
+            } else {
+                var inScope = false
+                for (i in ref.bodyStepStartIdx until ref.bodyStepEndIdx) {
+                    if (symbols.orderedStepIds[i] == ref.fromStepId) {
+                        inScope = true
+                        break
+                    }
+                }
+                if (!inScope) {
+                    issues += error(
+                        "OUT_OF_SCOPE_STOP_STEP_ID",
+                        ref.path,
+                        "Repeat '${ref.repeatId}' stopWhen references step '${ref.fromStepId}' outside its own body subtree",
+                    )
+                }
+            }
+        }
+        for ((vPath, refStepId, branchId) in symbols.branchStepRefs) {
+            if (refStepId !in symbols.allStepIds) {
+                issues += error(
+                    "DANGLING_BRANCH_STEP_ID",
+                    vPath,
+                    "Branch '$branchId' selector references missing step '$refStepId'; selector will always evaluate empty",
+                )
+            }
+        }
+        for (mt in symbols.mailboxTriggers) {
+            if (mt.channel !in symbols.publishedMailboxes &&
+                mt.channel !in symbols.closedMailboxes &&
+                mt.idleTimeoutMs == null
+            ) {
+                if (!mt.insideFirstCompleteParallel) {
+                    issues += error(
+                        "DEADLOCK_MAILBOX_TRIGGER",
+                        mt.path,
+                        "Repeat '${mt.repeatId}' waits on mailbox '${mt.channel}' with no publishToMailbox producer, no closeMailboxesOnExit, and no idleTimeoutMs (guaranteed deadlock)",
+                    )
+                } else {
+                    issues += warning(
+                        "UNPRODUCED_MAILBOX_TRIGGER",
+                        mt.path,
+                        "Repeat '${mt.repeatId}' waits on mailbox '${mt.channel}' with no declared producer (only exits when a sibling wins FIRST_COMPLETE_CANCEL_OTHERS)",
+                    )
+                }
+            }
+        }
+        for (cm in symbols.consumeMailboxRefs) {
+            if (cm.channel !in symbols.publishedMailboxes &&
+                cm.channel !in symbols.closedMailboxes &&
+                !cm.insideFirstCompleteParallel
+            ) {
+                issues += error(
+                    "ORPHAN_CONSUME_MAILBOX",
+                    cm.path,
+                    "Step '${cm.stepId}' consumes mailbox '${cm.channel}' which has no publishToMailbox producer or closeMailboxesOnExit declaration",
+                )
+            }
+        }
+        for ((vPath, slotKey, stepId) in symbols.readSlotRefs) {
+            if (slotKey !in symbols.writtenSlots) {
+                issues += error(
+                    "ORPHAN_READ_SLOT",
+                    vPath,
+                    "Step '$stepId' reads blackboard slot '$slotKey', which is absent from initialBlackboard and all writeSlot/emitOnExitSlot declarations",
+                )
+            }
+        }
     }
 
     private fun validateNode(
@@ -127,11 +247,13 @@ public object LoopPlanValidator {
         baseCwd: String,
         anchorCwd: String,
         enclosingReadOnly: Boolean,
+        insideFirstCompleteParallel: Boolean,
         projectTrusted: Boolean,
         fromProjectConfig: Boolean,
         seenNodeIds: MutableSet<String>,
         ancestorTrackIds: Set<String>,
         fs: FileSystem,
+        symbols: PlanSymbolTable,
         issues: MutableList<LoopValidationIssue>,
     ) {
         if (node.id.isBlank() || !isSafeId(node.id)) {
@@ -142,9 +264,37 @@ public object LoopPlanValidator {
 
         when (node) {
             is LoopNode.Step -> {
+                symbols.allStepIds += node.id
+                symbols.orderedStepIds += node.id
+                node.publishToMailbox?.trim()?.takeIf { it.isNotEmpty() }?.let { symbols.publishedMailboxes += it }
+                node.consumeMailbox?.trim()?.takeIf { it.isNotEmpty() }?.let { ch ->
+                    symbols.consumeMailboxRefs += ConsumeMailboxRef(
+                        path = "$path.consumeMailbox",
+                        channel = ch,
+                        stepId = node.id,
+                        insideFirstCompleteParallel = insideFirstCompleteParallel,
+                    )
+                }
+                node.writeSlot?.trim()?.takeIf { it.isNotEmpty() }?.let { symbols.writtenSlots += it }
+                for (slot in node.readSlots) {
+                    val cleanSlot = slot.trim()
+                    if (cleanSlot.isNotEmpty()) {
+                        symbols.readSlotRefs += Triple("$path.readSlots", cleanSlot, node.id)
+                    }
+                }
                 val role = plan.roles[node.roleId]
                 if (role == null) {
                     issues += error("UNKNOWN_ROLE", "$path.roleId", "Step '${node.id}' references unknown role '${node.roleId}'")
+                } else {
+                    val stepTrim = node.promptTemplate.trim()
+                    val roleTrim = role.systemPrompt?.trim().orEmpty()
+                    if (stepTrim.isNotEmpty() && roleTrim.isNotEmpty() && stepTrim == roleTrim) {
+                        issues += error(
+                            "DUPLICATE_STEP_ROLE_PROMPT",
+                            "$path.promptTemplate",
+                            "Step '${node.id}' repeats role '${role.id}' systemPrompt verbatim; leave step task blank to inherit without duplicate prompt tokens",
+                        )
+                    }
                 }
                 if (node.sessionPolicy is SessionPolicy.ReuseRole) {
                     val ratio = node.sessionPolicy.maxContextRatio
@@ -185,26 +335,52 @@ public object LoopPlanValidator {
                     issues += error("EMPTY_SEQUENCE", "$path.steps", "Sequence '${node.id}' must contain at least one child node")
                 }
                 for ((idx, child) in node.steps.withIndex()) {
-                    validateNode(child, "$path.steps[$idx]", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
+                    validateNode(child, "$path.steps[$idx]", plan, baseCwd, anchorCwd, enclosingReadOnly, insideFirstCompleteParallel, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, symbols, issues)
                 }
             }
 
             is LoopNode.Repeat -> {
+                node.emitOnExitSlot?.trim()?.takeIf { it.isNotEmpty() }?.let { symbols.writtenSlots += it }
+                for (ch in node.closeMailboxesOnExit) {
+                    val clean = ch.trim()
+                    if (clean.isNotEmpty()) symbols.closedMailboxes += clean
+                }
+                val trig = node.trigger
+                if (trig is TriggerPolicy.OnMailbox && trig.channel.isNotBlank()) {
+                    symbols.mailboxTriggers += MailboxTriggerRef(
+                        path = "$path.trigger",
+                        repeatId = node.id,
+                        channel = trig.channel.trim(),
+                        idleTimeoutMs = trig.idleTimeoutMs,
+                        insideFirstCompleteParallel = insideFirstCompleteParallel,
+                    )
+                }
                 node.guardrails?.let { validateGuardrails(it, "$path.guardrails", issues) }
                 validateTrigger(node.trigger, "$path.trigger", issues)
-                validateStopCondition(node.stopWhen, "$path.stopWhen", projectTrusted, fromProjectConfig, issues)
-                validateNode(node.body, "$path.body", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
+                val bodyStepStart = symbols.orderedStepIds.size
+                validateNode(node.body, "$path.body", plan, baseCwd, anchorCwd, enclosingReadOnly, insideFirstCompleteParallel, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, symbols, issues)
+                val bodyStepEnd = symbols.orderedStepIds.size
+                validateStopCondition(node.stopWhen, "$path.stopWhen", node.id, bodyStepStart, bodyStepEnd, projectTrusted, fromProjectConfig, symbols, issues)
             }
 
             is LoopNode.Branch -> {
                 if (node.cases.isEmpty() && node.otherwise == null) {
                     issues += error("EMPTY_BRANCH", path, "Branch '${node.id}' must have at least one case or otherwise")
                 }
+                when (val sel = node.selector) {
+                    is BranchSelector.LastVerdict -> sel.stepId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        symbols.branchStepRefs += Triple("$path.selector", it, node.id)
+                    }
+                    is BranchSelector.LastVerifierPassed -> sel.stepId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        symbols.branchStepRefs += Triple("$path.selector", it, node.id)
+                    }
+                    is BranchSelector.BlackboardKey -> Unit
+                }
                 for ((k, child) in node.cases) {
-                    validateNode(child, "$path.cases[$k]", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
+                    validateNode(child, "$path.cases[$k]", plan, baseCwd, anchorCwd, enclosingReadOnly, insideFirstCompleteParallel, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, symbols, issues)
                 }
                 node.otherwise?.let {
-                    validateNode(it, "$path.otherwise", plan, baseCwd, anchorCwd, enclosingReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, issues)
+                    validateNode(it, "$path.otherwise", plan, baseCwd, anchorCwd, enclosingReadOnly, insideFirstCompleteParallel, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds, fs, symbols, issues)
                 }
             }
 
@@ -212,6 +388,7 @@ public object LoopPlanValidator {
                 if (node.branches.isEmpty()) {
                     issues += error("EMPTY_PARALLEL", "$path.branches", "Parallel '${node.id}' must contain at least one branch")
                 }
+                val childFirstComplete = insideFirstCompleteParallel || node.join == JoinPolicy.FIRST_COMPLETE_CANCEL_OTHERS
                 val trackIds = LinkedHashSet<String>()
                 for ((idx, branch) in node.branches.withIndex()) {
                     val bPath = "$path.branches[$idx]"
@@ -233,7 +410,7 @@ public object LoopPlanValidator {
                         issues = issues,
                     )
                     val (childAnchor, childReadOnly) = resolveBranchStaticContext(branch.workspace, anchorCwd, enclosingReadOnly, fs)
-                    validateNode(branch.node, "$bPath.node", plan, baseCwd, childAnchor, childReadOnly, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds + branch.trackId, fs, issues)
+                    validateNode(branch.node, "$bPath.node", plan, baseCwd, childAnchor, childReadOnly, childFirstComplete, projectTrusted, fromProjectConfig, seenNodeIds, ancestorTrackIds + branch.trackId, fs, symbols, issues)
                 }
                 validateParallelWorkspaces(node, path, plan, anchorCwd, enclosingReadOnly, trackIds, fs, issues)
             }
@@ -435,17 +612,31 @@ public object LoopPlanValidator {
     private fun validateStopCondition(
         condition: StopCondition,
         path: String,
+        repeatId: String,
+        bodyStepStart: Int,
+        bodyStepEnd: Int,
         projectTrusted: Boolean,
         fromProjectConfig: Boolean,
+        symbols: PlanSymbolTable,
         issues: MutableList<LoopValidationIssue>,
     ) {
         when (condition) {
             is StopCondition.Never -> Unit
-            is StopCondition.VerdictEquals -> if (condition.verdict.isBlank()) {
-                issues += error("EMPTY_VERDICT", "$path.verdict", "VerdictEquals.verdict cannot be blank")
+            is StopCondition.VerdictEquals -> {
+                if (condition.verdict.isBlank()) {
+                    issues += error("EMPTY_VERDICT", "$path.verdict", "VerdictEquals.verdict cannot be blank")
+                }
+                condition.fromStepId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    symbols.stopStepRefs += StopStepRef(path, it, repeatId, bodyStepStart, bodyStepEnd)
+                }
             }
-            is StopCondition.VerdictIn -> if (condition.verdicts.isEmpty()) {
-                issues += error("EMPTY_VERDICTS", "$path.verdicts", "VerdictIn.verdicts cannot be empty")
+            is StopCondition.VerdictIn -> {
+                if (condition.verdicts.isEmpty()) {
+                    issues += error("EMPTY_VERDICTS", "$path.verdicts", "VerdictIn.verdicts cannot be empty")
+                }
+                condition.fromStepId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    symbols.stopStepRefs += StopStepRef(path, it, repeatId, bodyStepStart, bodyStepEnd)
+                }
             }
             is StopCondition.BlackboardEquals -> if (condition.key.isBlank()) {
                 issues += error("EMPTY_BLACKBOARD_KEY", "$path.key", "BlackboardEquals.key cannot be blank")
@@ -466,12 +657,12 @@ public object LoopPlanValidator {
                 }
             }
             is StopCondition.AllOf -> condition.conditions.forEachIndexed { idx, c ->
-                validateStopCondition(c, "$path.conditions[$idx]", projectTrusted, fromProjectConfig, issues)
+                validateStopCondition(c, "$path.conditions[$idx]", repeatId, bodyStepStart, bodyStepEnd, projectTrusted, fromProjectConfig, symbols, issues)
             }
             is StopCondition.AnyOf -> condition.conditions.forEachIndexed { idx, c ->
-                validateStopCondition(c, "$path.conditions[$idx]", projectTrusted, fromProjectConfig, issues)
+                validateStopCondition(c, "$path.conditions[$idx]", repeatId, bodyStepStart, bodyStepEnd, projectTrusted, fromProjectConfig, symbols, issues)
             }
-            is StopCondition.Not -> validateStopCondition(condition.condition, "$path.condition", projectTrusted, fromProjectConfig, issues)
+            is StopCondition.Not -> validateStopCondition(condition.condition, "$path.condition", repeatId, bodyStepStart, bodyStepEnd, projectTrusted, fromProjectConfig, symbols, issues)
         }
     }
 

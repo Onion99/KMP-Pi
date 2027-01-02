@@ -222,7 +222,8 @@ class LoopStudioTest {
                       "id": "step-critic",
                       "roleId": "godot-critic",
                       "promptTemplate": "五维只读评审当前切片，输出 APPROVED / REVISE_LOGIC / REVISE_ART。",
-                      "readSlots": ["arch_spec", "integration_report"]
+                      "readSlots": ["arch_spec", "integration_report"],
+                      "writeSlot": "revision_directive"
                     },
                     {
                       "type": "branch",
@@ -1417,11 +1418,18 @@ class LoopStudioTest {
                     val expectedCoderPrompt = "自行分析执行,做好基准压测对比,不可导致性能劣化,结束后提交和推送代码"
                     assertEquals(expectedPlannerPrompt, plannerSpec.systemPrompt)
                     assertEquals(expectedCoderPrompt, coderSpec.systemPrompt)
-                    assertEquals(expectedPlannerPrompt, starterSteps[0].promptTemplate)
-                    assertEquals(expectedCoderPrompt, starterSteps[1].promptTemplate)
+                    // Built-in starter steps leave promptTemplate blank to inherit role.systemPrompt cleanly with zero duplication
+                    assertEquals("", starterSteps[0].promptTemplate)
+                    assertEquals("", starterSteps[1].promptTemplate)
                 }
 
-                // 3. Starter preset roles & step prompts avoid boilerplate/contract leaks/Godot jargon
+                // 3. Starter preset roles & step prompts avoid boilerplate/contract leaks/Godot jargon and duplicate prompts
+                val starterValidation = LoopPlanValidator.validate(starterPlan, "/repo", projectTrusted = true, fs = fs)
+                assertTrue(starterValidation.isValid, "Starter validation errors: ${starterValidation.errors}")
+                assertTrue(
+                    starterValidation.warnings.none { it.code == "DUPLICATE_STEP_ROLE_PROMPT" },
+                    "Starter must have zero duplicate step/role prompts: ${starterValidation.warnings}",
+                )
                 for ((_, role) in starterPlan.roles) {
                     for (bad in bannedPhrases) {
                         assertFalse(bad in role.description, "Role ${role.id} desc leaked '$bad': ${role.description}")
@@ -1429,7 +1437,6 @@ class LoopStudioTest {
                     }
                 }
                 for (step in starterSteps) {
-                    assertTrue(step.promptTemplate.isNotBlank())
                     for (bad in bannedPhrases) {
                         assertFalse(bad in step.promptTemplate, "Step ${step.id} leaked '$bad': ${step.promptTemplate}")
                     }
@@ -1488,5 +1495,86 @@ class LoopStudioTest {
         assertEquals(RoleSource.GLOBAL, customCoder.source)
         assertEquals("Custom Go engineer", customCoder.spec.description)
         assertEquals("Write idiomatic Go tests first.", customCoder.spec.systemPrompt)
+    }
+
+    @Test
+    fun insertedStepsDefaultBlankToInheritRolePromptAndStudioDistinguishesRoleVsStepLabels() {
+        val fs = InMemoryFileSystem("/repo")
+        val roles = LoopRoleStore.discoverAll("/repo", "/agent", projectTrusted = true, fs = fs)
+
+        for (locale in listOf(PikLocale.ZH, PikLocale.EN)) {
+            PikI18n.withLocale(locale) {
+                val draft = LoopStudioDraft.defaultStarter(roles, initialGoal = "Optimize hot path")
+                val repeatBody = AstPath(listOf(AstSegment.RepeatBody))
+                val (afterPlannerInsert, plannerStepPath) = draft.insertStepUsingRole("planner", repeatBody)
+                val insertedPlanner = afterPlannerInsert.nodeAt(plannerStepPath) as LoopNode.Step
+                assertEquals("", insertedPlanner.promptTemplate, "Inserted read-only planner step must leave promptTemplate blank instead of reviewer boilerplate")
+                assertFalse("APPROVED" in insertedPlanner.promptTemplate)
+                assertFalse("REVISE" in insertedPlanner.promptTemplate)
+
+                val (afterCoderInsert, coderStepPath) = afterPlannerInsert.insertStepUsingRole("coder", plannerStepPath)
+                val insertedCoder = afterCoderInsert.nodeAt(coderStepPath) as LoopNode.Step
+                assertEquals("", insertedCoder.promptTemplate, "Inserted writer step must leave promptTemplate blank by default")
+
+                val modal = LoopStudioModal(
+                    initialDraft = afterCoderInsert,
+                    cwd = "/repo",
+                    projectTrusted = true,
+                    fs = fs,
+                    viewportHeightProvider = { 28 },
+                )
+                modal.setFocusForTest(StudioFocus.STEPS)
+                // Select newly inserted blank planner step
+                while (modal.currentSelectedAstPath() != plannerStepPath) {
+                    modal.handleInput("\u001B[B") // Down arrow
+                }
+                val rendered = modal.render(120).joinToString("\n") { stripAnsi(it) }
+                assertFalse("Prompt: " in rendered, "Studio must distinguish role prompt vs step task instead of ambiguous 'Prompt: ':\n$rendered")
+                if (locale == PikLocale.ZH) {
+                    assertTrue("角色设定：" in rendered, "Missing ZH role prompt label:\n$rendered")
+                    assertTrue("步骤任务：" in rendered, "Missing ZH step task label:\n$rendered")
+                    assertTrue("沿用角色设定与目标" in rendered, "Blank step should show inherit hint:\n$rendered")
+                } else {
+                    assertTrue("Role prompt: " in rendered, "Missing EN role prompt label:\n$rendered")
+                    assertTrue("Step task: " in rendered, "Missing EN step task label:\n$rendered")
+                    assertTrue("inherits role prompt & goal" in rendered, "Blank step should show inherit hint:\n$rendered")
+                }
+
+                // Step editor also renders distinct label and inherit preview when blank
+                val stepModal = LoopNodeEditorModal(
+                    initialNode = insertedPlanner,
+                    availableRoles = roles,
+                    onSave = {},
+                    onCancel = {},
+                )
+                val stepRendered = stepModal.render(96).joinToString("\n") { stripAnsi(it) }
+                if (locale == PikLocale.ZH) {
+                    assertTrue("步骤任务" in stepRendered)
+                    assertTrue("沿用角色设定与目标" in stepRendered)
+                } else {
+                    assertTrue("Step task" in stepRendered)
+                    assertTrue("inherits role prompt & goal" in stepRendered)
+                }
+
+                // LoopPromptAssembler anchors blank step prompts onto the bound role's instructions
+                val plannerRole = afterCoderInsert.roles.getValue("planner").spec
+                val assembled = LoopPromptAssembler.buildStepPrompt(
+                    plan = afterCoderInsert.toLoopPlan(),
+                    step = insertedPlanner,
+                    role = plannerRole,
+                    trackId = "main",
+                    iteration = 1,
+                    previousHandoff = null,
+                    blackboard = emptyMap(),
+                    peekedMails = emptyList(),
+                    pendingDirectives = emptyList(),
+                    gitSummary = null,
+                    executesToolsExternally = false,
+                    isReadOnly = true,
+                    handoffFilePath = null,
+                )
+                assertTrue("following your role instructions for 'planner'" in assembled, "Expected role-instruction anchor:\n$assembled")
+            }
+        }
     }
 }

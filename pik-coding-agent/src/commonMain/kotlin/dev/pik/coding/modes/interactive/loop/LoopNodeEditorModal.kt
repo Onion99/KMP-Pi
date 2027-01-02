@@ -595,7 +595,13 @@ public class LoopNodeEditorModal(
                 val pText = if (activeIdx == 2) {
                     stepPromptBuf.renderViewport((valW - suffixCols).coerceAtLeast(8), S.nodeStepPromptPlaceholder, InteractiveTheme::primary, InteractiveTheme::muted, InteractiveTheme::muted)
                 } else {
-                    truncateToWidth(InteractiveTheme.primary(stepFullPrompt.replace("\n", " ↵ ").ifEmpty { S.defaultTag }), (valW - suffixCols).coerceAtLeast(8))
+                    val preview = stepFullPrompt.trim().replace("\r", "").replace("\n", " ↵ ")
+                    val styled = if (preview.isEmpty()) {
+                        InteractiveTheme.muted(S.nodeStepPromptInheritPreview)
+                    } else {
+                        InteractiveTheme.primary(preview)
+                    }
+                    truncateToWidth(styled, (valW - suffixCols).coerceAtLeast(8))
                 }
                 out += row(2, S.nodeStepPromptLabel, pText + InteractiveTheme.muted(suffix))
                 out += row(3, S.nodeStepSessionLabel, InteractiveTheme.primary("◂ ${if (stepReuseRole) S.nodeStepSessionReuse else S.nodeStepSessionFresh} ▸"))

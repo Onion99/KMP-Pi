@@ -414,7 +414,7 @@ public class LoopRoleEditorModal(
             val styled = if (fullSystemPrompt.isBlank()) InteractiveTheme.muted(preview) else InteractiveTheme.primary(preview)
             truncateToWidth(styled, (valW - suffixCols).coerceAtLeast(8)) + InteractiveTheme.muted(promptSuffix)
         }
-        out += renderRow(Field.SYSTEM_PROMPT, "System Prompt", promptVal)
+        out += renderRow(Field.SYSTEM_PROMPT, S.roleSystemPromptLabel, promptVal)
 
         val scopeText = when (saveScope) {
             RoleSaveScope.INLINE -> S.roleScopeInline

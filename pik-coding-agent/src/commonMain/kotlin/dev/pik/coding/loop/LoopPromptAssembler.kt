@@ -132,6 +132,10 @@ public object LoopPromptAssembler {
             appendLine("<loop_step track=\"$trackId\" step=\"${step.id}\" role=\"${role.id}\" iteration=\"$iteration\">")
             if (step.promptTemplate.isNotBlank()) {
                 appendLine(trimWithEllipsis(step.promptTemplate.trim(), MAX_STEP_TEMPLATE_CHARS))
+            } else if (!role.systemPrompt.isNullOrBlank()) {
+                appendLine("Execute this step following your role instructions for '${role.id}' to make concrete progress toward <loop_goal>.")
+            } else if (role.description.isNotBlank()) {
+                appendLine("As role '${role.id}' (${trimWithEllipsis(role.description.trim(), 240)}), make concrete progress toward <loop_goal>.")
             } else {
                 appendLine("Continue making concrete progress toward <loop_goal> as role '${role.id}'.")
             }

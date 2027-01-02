@@ -626,6 +626,7 @@ public object EnStrings : PikStrings {
     override val loopSavePlanScopeTitle: String = "Blueprint Destination"
     override val loopSavePlanIdTitle: String = "Save LoopPlan JSON"
     override fun loopRestoredLastTemplate(name: String): String = "✓ Restored last template \"$name\""
+    override fun loopDryRunTitle(stepId: String): String = "Dry-Run Preview · $stepId (Zero Side-Effects)"
 
     // LoopStudioModal internals
     override val studioUnsavedTag: String = " · unsaved"
@@ -692,6 +693,7 @@ public object EnStrings : PikStrings {
     override val studioRoleFilterPlaceholder: String = "Filter roles..."
     override val studioRoleToolsLabel: String = "Tools: "
     override val studioRoleAllTools: String = "all tools"
+    override val studioRoleSystemPromptLabel: String = "Role prompt: "
     override val studioRolePromptEmpty: String = "(no system prompt yet; press E to edit)"
     override val studioRoleNoMatch: String = "(no matching roles)"
     override val studioOtherRolesDivider: String = "── Other Available Roles ──"
@@ -706,6 +708,8 @@ public object EnStrings : PikStrings {
     override val studioStepsFooter: String = "E edit · R role · Shift+R repeat · P parallel · B branch · Alt↑↓ move · X del"
     override fun studioNodeStepTitle(id: String, roleId: String, reuse: Boolean): String =
         "Step $id · @$roleId · ${if (reuse) "reuse session" else "fresh session"}"
+    override val studioStepTaskLabel: String = "Step task: "
+    override val studioStepTaskInheritHint: String = "(inherits role prompt & goal; press E to refine)"
     override fun studioNodeRepeatTitle(id: String, maxIter: Int): String = "Repeat $id · max $maxIter rounds"
     override val studioNodeRepeatHint: String = "Press E for iterations/stop/trigger · Shift+R to nest"
     override fun studioNodeParallelTitle(id: String, join: String): String = "Parallel $id · join=$join"
@@ -718,15 +722,37 @@ public object EnStrings : PikStrings {
     override val studioGoalPlaceholder: String = "Enter loop goal (auto-filled by AI draft)..."
     override val studioGoalEmptyHint: String = "(press G to set goal; auto-filled by AI draft)"
     override fun studioValidationPassed(roles: Int, steps: Int, warnings: Int): String {
-        val w = if (warnings > 0) " · ⚠ $warnings warning(s)" else ""
+        val w = if (warnings > 0) " · ⚠ $warnings warning(s) (J jump / F fix)" else ""
         return "  ✓ Valid · $roles roles · $steps steps · ready$w"
     }
     override fun studioValidationFailed(errors: Int, firstPath: String, firstMsg: String): String =
         "  ✖ Invalid ($errors): $firstPath — $firstMsg"
     override fun studioGlobalFooterWide(aiCount: Int): String {
         val w = if (aiCount > 0) " · W save AI($aiCount)" else ""
-        return "Alt+G AI draft · Tab pane$w · T templates · U undo · Ctrl+S save · Ctrl+Enter run · Esc close"
+        return "Alt+G AI draft · Tab pane · V preview · J/F fix$w · T templates · Ctrl+E quick edit · Ctrl+S save · Ctrl+Enter run"
     }
+    override fun studioAutoFixedBanner(count: Int): String = "✓ Auto-fixed $count semantic/drift issue(s) (press U to undo)"
+    override val studioNoFixableIssuesBanner: String = "No auto-fixable dangling refs, duplicate prompts, or role drift found"
+    override fun studioJumpedToIssueBanner(path: String, message: String): String = "Jumped to issue [$path]: $message"
+    override val studioNoIssuesBanner: String = "No validation errors or warnings"
+    override val studioRoleDriftedBadge: String = "drift"
+    override fun studioSyncedRoleBanner(roleId: String): String = "✓ Synced @$roleId from disk role card (press U to undo)"
+    override fun studioSyncedAllRolesBanner(count: Int): String = "✓ Synced $count drifted role card(s) from disk (press U to undo)"
+    override val studioNoDriftedRolesBanner: String = "All roles match disk cards; nothing to sync"
+    override fun studioStepTaskUpdatedBanner(stepId: String): String = "✓ Updated step task for $stepId"
+    override fun studioRolePromptUpdatedBanner(roleId: String): String = "✓ Updated role prompt for @$roleId"
+    override val studioDryRunEmpty: String = "(empty)"
+    override val studioDryRunModeCli: String = "External CLI"
+    override val studioDryRunModeApi: String = "API model"
+    override fun studioDryRunRuntimeLine(tools: String, perm: String, mcp: String, sessionPolicy: String): String =
+        "Tools: $tools · Perm: $perm · MCP: $mcp · Session: $sessionPolicy"
+    override fun studioDryRunMetricsLine(sysChars: Int, userChars: Int, estTokens: Int): String =
+        "Payload: System ${sysChars}ch + User ${userChars}ch ≈ $estTokens tokens (<2ms local dry-run)"
+    override val studioDryRunDuplicateWarn: String = "⚠ Step task duplicates role systemPrompt verbatim; clear step task to avoid sending twice"
+    override fun studioDryRunPlaceholders(note: String): String = "Runtime dynamic blocks: $note"
+    override fun studioDryRunSystemHeading(chars: Int): String = "── System Prompt (${chars} chars) ──"
+    override fun studioDryRunUserHeading(chars: Int): String = "── Compiled User Prompt (${chars} chars) ──"
+    override fun studioDryRunFooter(posTag: String): String = "↑↓/PgUp/PgDn scroll$posTag · Esc / Enter / V back to Loop Studio"
 
     // LoopRoleEditorModal
     override val roleErrInvalidId: String = "Invalid Role ID: use letters, digits, . _ - (e.g. sec-reviewer)"
@@ -750,6 +776,7 @@ public object EnStrings : PikStrings {
     override val roleMcpLabel: String = "MCP"
     override val roleMcpEnabled: String = "true (on)"
     override val roleMcpDisabled: String = "false (off)"
+    override val roleSystemPromptLabel: String = "Role prompt"
     override fun rolePromptLinesSuffix(lines: Int): String = " [${lines}L · Ctrl+E]"
     override val rolePromptPlaceholder: String = "Role duties, constraints, and expected verdicts..."
     override val rolePromptEmptyPreview: String = "(not set; Ctrl+E for multiline)"
@@ -767,8 +794,9 @@ public object EnStrings : PikStrings {
     override val nodeErrMaxIterPositive: String = "maxIterations must be a positive integer"
     override val nodeErrBranchNeedsCase: String = "Branch requires at least one case or otherwise fallback"
     override val nodeStepRoleLabel: String = "Role"
-    override val nodeStepPromptLabel: String = "Prompt"
-    override val nodeStepPromptPlaceholder: String = "What this step should do and output..."
+    override val nodeStepPromptLabel: String = "Step task"
+    override val nodeStepPromptPlaceholder: String = "Blank inherits role prompt & goal; optionally refine..."
+    override val nodeStepPromptInheritPreview: String = "(inherits role prompt & goal)"
     override fun nodeStepPromptLines(lines: Int): String = " [${lines}L·Ctrl+E]"
     override val nodeStepSessionLabel: String = "Session"
     override val nodeStepSessionReuse: String = "ReuseRole (keep session)"

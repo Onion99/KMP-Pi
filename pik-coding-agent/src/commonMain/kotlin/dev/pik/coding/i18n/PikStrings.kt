@@ -513,6 +513,7 @@ public interface PikStrings {
     val loopSavePlanScopeTitle: String
     val loopSavePlanIdTitle: String
     fun loopRestoredLastTemplate(name: String): String
+    fun loopDryRunTitle(stepId: String): String
 
     // LoopStudioModal internals
     val studioUnsavedTag: String
@@ -570,6 +571,7 @@ public interface PikStrings {
     val studioRoleFilterPlaceholder: String
     val studioRoleToolsLabel: String
     val studioRoleAllTools: String
+    val studioRoleSystemPromptLabel: String
     val studioRolePromptEmpty: String
     val studioRoleNoMatch: String
     val studioOtherRolesDivider: String
@@ -580,6 +582,8 @@ public interface PikStrings {
     fun studioStepsHeader(planName: String, stepCount: Int): String
     val studioStepsFooter: String
     fun studioNodeStepTitle(id: String, roleId: String, reuse: Boolean): String
+    val studioStepTaskLabel: String
+    val studioStepTaskInheritHint: String
     fun studioNodeRepeatTitle(id: String, maxIter: Int): String
     val studioNodeRepeatHint: String
     fun studioNodeParallelTitle(id: String, join: String): String
@@ -594,6 +598,26 @@ public interface PikStrings {
     fun studioValidationPassed(roles: Int, steps: Int, warnings: Int): String
     fun studioValidationFailed(errors: Int, firstPath: String, firstMsg: String): String
     fun studioGlobalFooterWide(aiCount: Int): String
+    fun studioAutoFixedBanner(count: Int): String
+    val studioNoFixableIssuesBanner: String
+    fun studioJumpedToIssueBanner(path: String, message: String): String
+    val studioNoIssuesBanner: String
+    val studioRoleDriftedBadge: String
+    fun studioSyncedRoleBanner(roleId: String): String
+    fun studioSyncedAllRolesBanner(count: Int): String
+    val studioNoDriftedRolesBanner: String
+    fun studioStepTaskUpdatedBanner(stepId: String): String
+    fun studioRolePromptUpdatedBanner(roleId: String): String
+    val studioDryRunEmpty: String
+    val studioDryRunModeCli: String
+    val studioDryRunModeApi: String
+    fun studioDryRunRuntimeLine(tools: String, perm: String, mcp: String, sessionPolicy: String): String
+    fun studioDryRunMetricsLine(sysChars: Int, userChars: Int, estTokens: Int): String
+    val studioDryRunDuplicateWarn: String
+    fun studioDryRunPlaceholders(note: String): String
+    fun studioDryRunSystemHeading(chars: Int): String
+    fun studioDryRunUserHeading(chars: Int): String
+    fun studioDryRunFooter(posTag: String): String
 
     // LoopRoleEditorModal
     val roleErrInvalidId: String
@@ -616,6 +640,7 @@ public interface PikStrings {
     val roleMcpLabel: String
     val roleMcpEnabled: String
     val roleMcpDisabled: String
+    val roleSystemPromptLabel: String
     fun rolePromptLinesSuffix(lines: Int): String
     val rolePromptPlaceholder: String
     val rolePromptEmptyPreview: String
@@ -635,6 +660,7 @@ public interface PikStrings {
     val nodeStepRoleLabel: String
     val nodeStepPromptLabel: String
     val nodeStepPromptPlaceholder: String
+    val nodeStepPromptInheritPreview: String
     fun nodeStepPromptLines(lines: Int): String
     val nodeStepSessionLabel: String
     val nodeStepSessionReuse: String
